@@ -6,7 +6,6 @@ on:
       version:
         description: Image version (must match freedo-ru02-test/config.yaml)
         required: true
-        default: "0.12.1-ru02test.1"
 
 permissions:
   contents: read

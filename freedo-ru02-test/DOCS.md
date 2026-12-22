@@ -1,8 +1,9 @@
 # freedo RU02 test
 
 This add-on runs the image built from the `experiment/ru02-dazzle` branch of
-XrobproX/freedo. It is separate from the original freedo add-ons. The branch
-does not yet implement RU02 Dazzle mode.
+XrobproX/freedo. It is separate from the original freedo add-ons.
+The experimental RU02 notification is off by default and has not been
+confirmed on hardware.
 
 Before switching, download a backup from the running freedo add-on. The backup
 contains the network key; keep it private. Stop the original add-on and turn off
@@ -10,6 +11,17 @@ its start-on-boot option. Configure the test add-on with the same radio bridge
 and leave Transmit off. Start it, restore the backup, check the installation,
 and only then enable Transmit. Never run two coordinators on the same radio
 network.
+
+In the test dashboard, open Rooms and devices and expand the RU02. Enable
+the experimental notification only for the chosen RU02, then change the room
+setpoint manually and observe the display and normal heating behavior. The
+switch shows the configuration freedo serves, not a confirmation from the
+device. If it is unavailable, the thermostat configuration and its interface
+module ID must first be known and not cleared. Do not set or change an interface
+module ID solely to enable this test.
+The config re-read and firmware behavior may affect heating, especially with a
+boiler connection; stop the test if anything behaves unexpectedly. Disable the
+switch before rolling back and allow the device to re-read the configuration.
 
 To return, stop the test add-on and start the original. The add-ons have separate
 databases, so changes made during the test do not appear in the original unless
