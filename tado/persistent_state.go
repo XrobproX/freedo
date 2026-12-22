@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,6 +97,9 @@ func (e *EmuState) ExportDesiredState() DesiredState {
 	for k, v := range e.moduleID {
 		out.InterfaceModule[k] = v
 	}
+	for k := range e.moduleCleared {
+		out.InterfaceModule[k] = clearedModule
+	}
 	for k, v := range e.childLock {
 		out.ChildLock[k] = v
 	}
@@ -131,8 +136,13 @@ func (e *EmuState) RestoreDesiredState(in DesiredState) error {
 	tempUnitF := cloneBoolMap(in.TempUnitF)
 	offlineSched := cloneBoolMap(in.OfflineSchedule)
 	moduleID := make(map[string]uint16, len(in.InterfaceModule))
+	moduleCleared := map[string]bool{}
 	dropped := map[string]InterfaceModuleIssue{}
 	for key, value := range in.InterfaceModule {
+		if value == clearedModule && e.isThermostat(key) {
+			moduleCleared[key] = true
+			continue
+		}
 		if err := validThermostatModule(value); err != nil {
 			dropped[key] = InterfaceModuleIssue{Module: value, Family: InterfaceModuleFamily(value), Refused: true,
 				Reason: "dropped from the stored state: " + err.Error()}
@@ -196,7 +206,13 @@ func (e *EmuState) RestoreDesiredState(in DesiredState) error {
 		}
 		e.boostTimers[zoned] = e.restoredTimer(value)
 	}
+	live := e.moduleID
 	e.moduleID = moduleID
+	e.moduleCleared = moduleCleared
+	e.moduleSource = make(map[string]string, len(moduleID))
+	for key := range moduleID {
+		e.moduleSource[key] = sourceStored
+	}
 	for key, issue := range dropped {
 		e.moduleIssue[key] = issue
 		e.log.Log("Config", key, "", rsnModuleDropped+"="+strconv.Itoa(int(issue.Module)), "")
@@ -210,7 +226,32 @@ func (e *EmuState) RestoreDesiredState(in DesiredState) error {
 	e.restoreFwState(in.FwState)
 	e.withheldLogged = map[string]bool{}
 	e.refreshThermostatDocuments()
+	e.rereadRestoredModules(live)
 	return nil
+}
+
+// rereadRestoredModules warns about each wall thermostat whose restored interface
+// module id differs from the one served before the restore, and queues its
+// re-read trigger at once: the rebuilt document can carry the ETag of the
+// restored one, which moves nothing, and the thermostat would reflash to the
+// restored id at its next hourly GET.
+func (e *EmuState) rereadRestoredModules(live map[string]uint16) {
+	if e.inst == nil {
+		return
+	}
+	for _, key := range slices.Sorted(maps.Keys(live)) {
+		restored, ok := e.moduleID[key]
+		if !ok || restored == live[key] {
+			continue
+		}
+		dev, err := e.inst.Resolve(key)
+		if err != nil {
+			continue
+		}
+		e.flagModule(dev, restored, false, "the restore changed the served id from "+
+			strconv.Itoa(int(live[key]))+" to "+strconv.Itoa(int(restored)))
+		e.rereadThermostat(dev, true)
+	}
 }
 
 func validateDesiredState(in DesiredState) error {

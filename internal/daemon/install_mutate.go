@@ -208,6 +208,13 @@ func (o *optHAArea) UnmarshalJSON(b []byte) error {
 // behind. On any error the transaction rolls back and the database is untouched.
 func (s *stateStore) mutate(ctx context.Context, expect *uint64,
 	apply func(ctx context.Context, tx querier, cur *tado.Install) error) (installResult, error) {
+	return s.mutateOrTry(ctx, expect, false, apply)
+}
+
+// mutateOrTry is mutate. With try it makes every check, then drops the writes and
+// answers the revision the database holds.
+func (s *stateStore) mutateOrTry(ctx context.Context, expect *uint64, try bool,
+	apply func(ctx context.Context, tx querier, cur *tado.Install) error) (installResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return installResult{}, err
@@ -232,6 +239,9 @@ func (s *stateStore) mutate(ctx context.Context, expect *uint64,
 			msg: fmt.Sprintf("the installation is at revision %d, the request carries %d", rev, *expect),
 			rev: rev,
 		}
+	}
+	if try {
+		return installResult{Install: candidate, Rev: rev, Warnings: candidate.Warnings()}, nil
 	}
 	rev++
 	if _, err := tx.ExecContext(ctx,
@@ -376,10 +386,10 @@ func clearInstallValue(ctx context.Context, q querier, key string) error {
 
 func checkDeviceKind(kind string) error {
 	switch tado.DeviceKind(kind) {
-	case tado.KindValve, tado.KindThermostat, tado.KindBridge:
+	case tado.KindValve, tado.KindThermostat, tado.KindSensor, tado.KindBridge:
 		return nil
 	}
-	return badf("unknown device kind %q: one of valve, thermostat, bridge", kind)
+	return badf("unknown device kind %q: one of valve, thermostat, sensor, bridge", kind)
 }
 
 func checkZoneKind(kind string) error {
@@ -779,26 +789,31 @@ func (s *stateStore) DeleteDevice(ctx context.Context, ref string, expect *uint6
 
 func (s *stateStore) CreateZone(ctx context.Context, c zoneCreate) (installResult, error) {
 	return s.mutate(ctx, c.Rev, func(ctx context.Context, tx querier, cur *tado.Install) error {
-		if c.Number == nil {
-			return badf("number is required")
-		}
-		if err := checkZoneKind(c.Kind); err != nil {
-			return err
-		}
-		switch found, err := zoneExists(ctx, tx, *c.Number); {
-		case err != nil:
-			return err
-		case found:
-			return conflictf("zone %d is already declared", *c.Number)
-		}
-		circuit, err := zoneCircuitValue(ctx, tx, c.Circuit)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO zone (number, name, kind, circuit) VALUES (?, ?, ?, ?)`,
-			*c.Number, c.Name, c.Kind, circuit)
-		return err
+		return createZone(ctx, tx, c)
 	})
+}
+
+// createZone adds the row of a new zone.
+func createZone(ctx context.Context, tx querier, c zoneCreate) error {
+	if c.Number == nil {
+		return badf("number is required")
+	}
+	if err := checkZoneKind(c.Kind); err != nil {
+		return err
+	}
+	switch found, err := zoneExists(ctx, tx, *c.Number); {
+	case err != nil:
+		return err
+	case found:
+		return conflictf("zone %d is already declared", *c.Number)
+	}
+	circuit, err := zoneCircuitValue(ctx, tx, c.Circuit)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO zone (number, name, kind, circuit) VALUES (?, ?, ?, ?)`,
+		*c.Number, c.Name, c.Kind, circuit)
+	return err
 }
 
 // zoneCircuitValue turns the circuit field of a request into the column value,
@@ -819,87 +834,96 @@ func zoneCircuitValue(ctx context.Context, q querier, circuit optInt) (any, erro
 
 func (s *stateStore) PatchZone(ctx context.Context, number int, p zonePatch) (installResult, error) {
 	return s.mutate(ctx, p.Rev, func(ctx context.Context, tx querier, cur *tado.Install) error {
-		switch found, err := zoneExists(ctx, tx, number); {
-		case err != nil:
-			return err
-		case !found:
-			return notFoundf("no zone %d", number)
-		}
-		if p.Name != nil {
-			if _, err := tx.ExecContext(ctx, `UPDATE zone SET name = ? WHERE number = ?`, *p.Name, number); err != nil {
-				return err
-			}
-		}
-		if p.Kind != nil {
-			if err := checkZoneKind(*p.Kind); err != nil {
-				return err
-			}
-			if z, err := cur.ZoneByNumber(number); err == nil && string(z.Kind) != *p.Kind {
-				// A heating program does not fit a hot-water zone, nor the reverse.
-				if _, err := tx.ExecContext(ctx, `DELETE FROM zone_program WHERE zone = ?`, number); err != nil {
-					return err
-				}
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE zone SET kind = ? WHERE number = ?`, *p.Kind, number); err != nil {
-				return err
-			}
-		}
-		if p.Circuit.set {
-			circuit, err := zoneCircuitValue(ctx, tx, p.Circuit)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE zone SET circuit = ? WHERE number = ?`, circuit, number); err != nil {
-				return err
-			}
-		}
-		if p.OpenWindowDetection != nil {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE zone SET open_window_detection = ? WHERE number = ?`,
-				boolInt(*p.OpenWindowDetection), number); err != nil {
-				return err
-			}
-		}
-		if p.OpenWindowDuration != nil {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE zone SET open_window_duration_sec = ? WHERE number = ?`,
-				*p.OpenWindowDuration, number); err != nil {
-				return err
-			}
-		}
-		if err := patchDeviceOverlayEnd(ctx, tx, cur, number, p); err != nil {
-			return err
-		}
-		if err := patchZoneOffset(ctx, tx, cur, number, p); err != nil {
-			return err
-		}
-		if err := patchZonePID(ctx, tx, cur, number, p.PID); err != nil {
-			return err
-		}
-		if err := patchZoneOwner(ctx, tx, cur, number, p); err != nil {
-			return err
-		}
-		if err := patchZoneAway(ctx, tx, number, p.AwayTemperatureC); err != nil {
-			return err
-		}
-		if err := patchZoneRadiatorW(ctx, tx, number, p.RadiatorW); err != nil {
-			return err
-		}
-		if err := patchZoneSharedSpace(ctx, tx, number, p.SharedSpace); err != nil {
-			return err
-		}
-		if err := patchZoneHAArea(ctx, tx, number, p.HAArea); err != nil {
-			return err
-		}
-		switch {
-		case p.EarlyStart == nil:
-		case *p.EarlyStart:
-			return setInstallValue(ctx, tx, install.EarlyStartKey(number), "1")
-		default:
-			return clearInstallValue(ctx, tx, install.EarlyStartKey(number))
-		}
-		return nil
+		return patchZone(ctx, tx, cur, number, p)
 	})
+}
+
+// patchZone applies the fields of p to a declared zone. cur is the installation
+// from before the transaction.
+func patchZone(ctx context.Context, tx querier, cur *tado.Install, number int, p zonePatch) error {
+	switch found, err := zoneExists(ctx, tx, number); {
+	case err != nil:
+		return err
+	case !found:
+		return notFoundf("no zone %d", number)
+	}
+	if p.Name != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE zone SET name = ? WHERE number = ?`, *p.Name, number); err != nil {
+			return err
+		}
+	}
+	if p.Kind != nil {
+		if err := checkZoneKind(*p.Kind); err != nil {
+			return err
+		}
+		if z, err := cur.ZoneByNumber(number); err == nil && string(z.Kind) != *p.Kind {
+			// A heating program does not fit a hot-water zone, nor the reverse.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM zone_program WHERE zone = ?`, number); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE zone SET kind = ? WHERE number = ?`, *p.Kind, number); err != nil {
+			return err
+		}
+	}
+	if p.Circuit.set {
+		circuit, err := zoneCircuitValue(ctx, tx, p.Circuit)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE zone SET circuit = ? WHERE number = ?`, circuit, number); err != nil {
+			return err
+		}
+	}
+	if p.OpenWindowDetection != nil {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE zone SET open_window_detection = ? WHERE number = ?`,
+			boolInt(*p.OpenWindowDetection), number); err != nil {
+			return err
+		}
+	}
+	if p.OpenWindowDuration != nil {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE zone SET open_window_duration_sec = ? WHERE number = ?`,
+			*p.OpenWindowDuration, number); err != nil {
+			return err
+		}
+	}
+	if err := patchDeviceOverlayEnd(ctx, tx, cur, number, p); err != nil {
+		return err
+	}
+	if err := patchZoneOffset(ctx, tx, cur, number, p); err != nil {
+		return err
+	}
+	if err := patchZonePID(ctx, tx, cur, number, p.PID); err != nil {
+		return err
+	}
+	if err := patchZoneOwner(ctx, tx, cur, number, p); err != nil {
+		return err
+	}
+	if err := patchZoneMeasurePush(ctx, tx, cur, number, p); err != nil {
+		return err
+	}
+	if err := patchZoneAway(ctx, tx, number, p.AwayTemperatureC); err != nil {
+		return err
+	}
+	if err := patchZoneRadiatorW(ctx, tx, number, p.RadiatorW); err != nil {
+		return err
+	}
+	if err := patchZoneSharedSpace(ctx, tx, number, p.SharedSpace); err != nil {
+		return err
+	}
+	if err := patchZoneHAArea(ctx, tx, number, p.HAArea); err != nil {
+		return err
+	}
+	switch {
+	case p.EarlyStart == nil:
+	case *p.EarlyStart:
+		return setInstallValue(ctx, tx, install.EarlyStartKey(number), "1")
+	default:
+		return clearInstallValue(ctx, tx, install.EarlyStartKey(number))
+	}
+	return nil
 }
 
 // patchDeviceOverlayEnd applies the end rule fields of p on the rule the zone
@@ -1085,6 +1109,12 @@ func (s *stateStore) DeleteZone(ctx context.Context, number int, expect *uint64)
 		if err := clearInstallValue(ctx, tx, install.ZonePIDKey(number)); err != nil {
 			return err
 		}
+		if err := clearInstallValue(ctx, tx, install.ZoneOwnerKey(number)); err != nil {
+			return err
+		}
+		if err := clearInstallValue(ctx, tx, install.ZoneMeasurePushKey(number)); err != nil {
+			return err
+		}
 		if err := clearInstallValue(ctx, tx, install.AwayTemperatureKey(number)); err != nil {
 			return err
 		}
@@ -1100,6 +1130,23 @@ func (s *stateStore) DeleteZone(ctx context.Context, number int, expect *uint64)
 		// A zone later declared under the same number starts with no program.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM zone_program WHERE zone = ?`, number); err != nil {
 			return err
+		}
+		order, stored, err := roomOrderFrom(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if stored {
+			remaining := make([]int, 0, len(order))
+			for _, room := range order {
+				if room != number {
+					remaining = append(remaining, room)
+				}
+			}
+			if len(remaining) != len(order) {
+				if err := saveRoomOrder(ctx, tx, remaining); err != nil {
+					return err
+				}
+			}
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM zone WHERE number = ?`, number)
 		return err
@@ -1406,4 +1453,31 @@ func patchZoneOwner(ctx context.Context, tx querier, cur *tado.Install, number i
 		return err
 	}
 	return setInstallValue(ctx, tx, install.ZoneOwnerKey(number), string(raw))
+}
+
+// patchZoneMeasurePush stores when the zone pushes its measure. Only a heating
+// zone takes it. The default, a push each minute, is not stored.
+func patchZoneMeasurePush(ctx context.Context, tx querier, cur *tado.Install, number int, p zonePatch) error {
+	mode := p.MeasurePush
+	if mode == nil {
+		return nil
+	}
+	if msg := tado.CheckMeasurePush(*mode); msg != "" {
+		return badf("measure_push: %s", msg)
+	}
+	z, err := cur.ZoneByNumber(number)
+	if err != nil {
+		return notFoundf("no zone %d", number)
+	}
+	if z.Kind != tado.ZoneHeating {
+		return badf("measure_push: zone %d is not a heating zone", number)
+	}
+	if *mode == tado.MeasurePushMinute {
+		return clearInstallValue(ctx, tx, install.ZoneMeasurePushKey(number))
+	}
+	raw, err := json.Marshal(*mode)
+	if err != nil {
+		return err
+	}
+	return setInstallValue(ctx, tx, install.ZoneMeasurePushKey(number), string(raw))
 }

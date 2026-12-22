@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import timedelta
 import logging
 from typing import Any
 
@@ -21,20 +22,34 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 
 from .api import FreedoAuthError, FreedoClient, FreedoConnectionError, FreedoError
+from .cloud import (
+    CloudClient,
+    CloudError,
+    CloudLoginExpired,
+    CloudLoginPending,
+    CloudRateLimit,
+)
 from .const import (
     CONF_OUTDOOR_ENTITY,
     CONF_ROOM_TEMP_PAUSED,
     CONF_ROOM_TEMPS,
+    CONF_SETPOINT_END_RULE,
+    CONF_SETPOINT_END_SEC,
     CONF_TOKEN,
     CONF_WINDOWS,
     DEFAULT_PORT,
     DOMAIN,
 )
 from .model import (
+    OVERLAY_END_DEFAULT_SEC,
+    OVERLAY_END_MAX_SEC,
+    OVERLAY_END_MIN_SEC,
+    ZONE_OVERLAY_RULES,
     FreedoData,
     Zone,
     room_temp_paused,
     room_temp_zones,
+    setpoint_end_rule,
     window_zones,
 )
 from .rooms import (
@@ -52,6 +67,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # The field of the step Rooms, and the fields of the page of a room.
 CONF_ROOM = "room"
+# The field of the step that chooses the home of an import.
+CONF_HOME = "home"
 CONF_AREA = "area"
 CONF_SOURCE = "temperature_source"
 # The choice of the step Rooms that ends the options.
@@ -75,6 +92,20 @@ async def _validate(hass: HomeAssistant, host: str, port: int, token: str) -> st
         _LOGGER.exception("Unexpected answer from freedo at %s:%s", host, port)
         return "unknown"
     return None
+
+
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def _week(programs: list[dict[str, Any]] | None) -> str:
+    """The lowest and the highest temperature of a weekly program, "-" without
+    one. A form cannot translate a run-time text, so it holds numbers only."""
+    temps = [e["setpoint_c"] for p in programs or [] for e in p["entries"] if e["enabled"]]
+    if not temps:
+        return "-"
+    low, high = min(temps), max(temps)
+    return f"{low:g} °C" if low == high else f"{low:g} - {high:g} °C"
 
 
 class FreedoConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -186,15 +217,218 @@ class FreedoOptionsFlow(OptionsFlowWithReload):
     uses, and opens the page of one: area, temperature source and window
     sensors. A page writes its room on submit, with no reload, and
     returns to the list. Outdoor maps the outdoor temperature sensor and
-    reloads the entry."""
+    reloads the entry. Cloud imports rooms, schedules and settings of a tado
+    account. The login ends with the flow: nothing of it is stored."""
 
     def __init__(self) -> None:
         self._room = 0
+        self._cloud: CloudClient | None = None
+        self._cloud_login = {"url": "", "code": ""}
+        self._homes: dict[str, str] = {}
+        self._snapshot: dict[str, Any] = {}
+        self._preview: dict[str, Any] = {}
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        return self.async_show_menu(step_id="init", menu_options=["rooms", "outdoor"])
+        return self.async_show_menu(step_id="init", menu_options=["rooms", "outdoor", "changes", "cloud"])
+
+    async def async_step_changes(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The end rule of a room temperature that a standard climate action
+        sets, as a thermostat card does. That action carries no end rule."""
+        options = self.config_entry.options
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            rule = user_input[CONF_SETPOINT_END_RULE]
+            saved = {
+                k: v
+                for k, v in options.items()
+                if k not in (CONF_SETPOINT_END_RULE, CONF_SETPOINT_END_SEC)
+            }
+            saved[CONF_SETPOINT_END_RULE] = rule
+            if rule == "timer":
+                length = user_input.get(CONF_SETPOINT_END_SEC)
+                seconds = int(timedelta(**length).total_seconds()) if length else 0
+                if OVERLAY_END_MIN_SEC <= seconds <= OVERLAY_END_MAX_SEC:
+                    saved[CONF_SETPOINT_END_SEC] = seconds
+                else:
+                    errors[CONF_SETPOINT_END_SEC] = "timer_length"
+            if not errors:
+                return self.async_create_entry(data=saved)
+        rule, seconds = setpoint_end_rule(
+            options.get(CONF_SETPOINT_END_RULE), options.get(CONF_SETPOINT_END_SEC)
+        )
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_SETPOINT_END_RULE): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=list(ZONE_OVERLAY_RULES),
+                        translation_key="overlay_end_rule",
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                ),
+                vol.Optional(CONF_SETPOINT_END_SEC): selector.DurationSelector(
+                    selector.DurationSelectorConfig(enable_day=True)
+                ),
+            }
+        )
+        length = seconds or OVERLAY_END_DEFAULT_SEC
+        return self.async_show_form(
+            step_id="changes",
+            data_schema=self.add_suggested_values_to_schema(
+                schema,
+                user_input
+                or {
+                    CONF_SETPOINT_END_RULE: rule,
+                    CONF_SETPOINT_END_SEC: {
+                        "days": length // 86400,
+                        "hours": length % 86400 // 3600,
+                        "minutes": length % 3600 // 60,
+                        "seconds": length % 60,
+                    },
+                },
+            ),
+            errors=errors,
+        )
+
+    async def async_step_cloud(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show the login link, and go on once the user confirmed it there."""
+        if self._loaded_data() is None:
+            return self.async_abort(reason="not_loaded")
+        errors: dict[str, str] = {}
+        if self._cloud is not None and user_input is not None:
+            try:
+                await self._cloud.finish_login()
+                self._homes = await self._cloud.homes()
+                if not self._homes:
+                    return self.async_abort(reason="cloud_no_room")
+                if len(self._homes) > 1:
+                    return await self.async_step_cloud_home()
+                return await self._read_home(next(iter(self._homes)))
+            except CloudLoginPending:
+                errors["base"] = "cloud_pending"
+            except CloudLoginExpired:
+                self._cloud = None
+                errors["base"] = "cloud_expired"
+            except CloudRateLimit:
+                return self.async_abort(reason="cloud_rate_limit")
+            except CloudError as err:
+                _LOGGER.warning("Import: %s", err)
+                errors["base"] = "cloud_failed"
+        return await self._cloud_login_form(errors)
+
+    async def _cloud_login_form(self, errors: dict[str, str]) -> ConfigFlowResult:
+        """Show the link of the open login, or of a new one."""
+        if self._cloud is None:
+            cloud = CloudClient(async_get_clientsession(self.hass))
+            try:
+                url, code = await cloud.start_login()
+            except CloudError as err:
+                _LOGGER.warning("Import: %s", err)
+                return self.async_abort(reason="cloud_unreachable")
+            self._cloud = cloud
+            self._cloud_login = {"url": url, "code": code}
+        return self.async_show_form(
+            step_id="cloud",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders=self._cloud_login,
+        )
+
+    async def async_step_cloud_home(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if user_input is not None:
+            try:
+                return await self._read_home(user_input[CONF_HOME])
+            except CloudRateLimit:
+                return self.async_abort(reason="cloud_rate_limit")
+        homes = [selector.SelectOptionDict(value=i, label=n) for i, n in self._homes.items()]
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_HOME): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=homes, mode=selector.SelectSelectorMode.LIST
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="cloud_home", data_schema=schema)
+
+    async def _read_home(self, home: str) -> ConfigFlowResult:
+        """Read the home and let the daemon say what an import would write. The login
+        ends with the read, so after a failed one the user logs in again."""
+        assert self._cloud is not None
+        cloud, self._cloud = self._cloud, None
+        try:
+            self._snapshot = await cloud.snapshot(home)
+        except CloudRateLimit:
+            raise
+        except CloudError as err:
+            _LOGGER.warning("Import: %s", err)
+            return await self._cloud_login_form({"base": "cloud_read_failed"})
+        if not self._snapshot["zones"]:
+            return self.async_abort(reason="cloud_no_room")
+        client = self.config_entry.runtime_data.client
+        try:
+            self._preview = await client.preview_import(self._snapshot)
+        except FreedoError as err:
+            return self._import_refused(err)
+        return await self.async_step_cloud_rooms()
+
+    def _import_refused(self, err: FreedoError) -> ConfigFlowResult:
+        _LOGGER.warning("Import refused: %s", err)
+        return self.async_abort(reason="cloud_refused", description_placeholders={"error": str(err)})
+
+    async def async_step_cloud_rooms(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose the rooms. A new room is ticked. A room that freedo has already
+        is not, because the import replaces its schedule and settings."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            chosen = set(user_input[CONF_ROOM])
+            zones = [z for z in self._snapshot["zones"] if str(z["id"]) in chosen]
+            if zones:
+                runtime = self.config_entry.runtime_data
+                try:
+                    await runtime.client.run_import({**self._snapshot, "zones": zones})
+                except FreedoError as err:
+                    return self._import_refused(err)
+                await runtime.coordinator.async_refresh()
+                return self.async_abort(
+                    reason="cloud_done",
+                    description_placeholders={"rooms": ", ".join(z["name"] for z in zones)},
+                )
+            errors[CONF_ROOM] = "cloud_choose"
+        data = self._loaded_data()
+        rows, options, new = [], [], []
+        for zone in self._preview["zones"]:
+            declared = data.zones.get(zone["number"]) if data is not None else None
+            target = declared.name if declared is not None and not zone["create"] else "-"
+            rows.append(f"| {_cell(zone['name'])} | {_cell(target)} | {_week(zone['programs'])} |")
+            options.append(selector.SelectOptionDict(value=str(zone["id"]), label=zone["name"]))
+            if zone["create"]:
+                new.append(str(zone["id"]))
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_ROOM, default=new): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=options, multiple=True, mode=selector.SelectSelectorMode.LIST
+                    )
+                )
+            }
+        )
+        return self.async_show_form(
+            step_id="cloud_rooms",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"rooms": "\n".join(rows)},
+        )
 
     async def async_step_outdoor(
         self, user_input: dict[str, Any] | None = None

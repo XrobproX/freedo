@@ -1,9 +1,11 @@
 package tado
 
 import (
+	"bytes"
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 )
 
 // servedModules returns every tag 015d value of the document held for dev.
@@ -198,7 +200,8 @@ func TestThermostatLearnsModuleFromCodesReport(t *testing.T) {
 
 // TestThermostatRefusesUnsafeModule: 0, 112, 0x7fff and an id outside the
 // family table are never learned for the thermostat. A report is refused; the
-// durable state restores without the id and flags the drop.
+// durable state restores without the id and flags the drop. A stored 0 is the
+// mark of a cleared id instead (TestClearedModuleSurvivesARestore).
 func TestThermostatRefusesUnsafeModule(t *testing.T) {
 	in := synthInstall(t)
 	ru, _ := synthDevices(t, in)
@@ -210,6 +213,9 @@ func TestThermostatRefusesUnsafeModule(t *testing.T) {
 		}
 		if e.TakeInterfaceModuleLearned() {
 			t.Errorf("015d=%d: the report was learned", module)
+		}
+		if module == clearedModule {
+			continue
 		}
 		state := e.ExportDesiredState()
 		state.InterfaceModule[hexEUI(ru)] = module
@@ -239,7 +245,7 @@ func TestThermostatLearnsModuleFromCachedDocument(t *testing.T) {
 	cached := func(module uint16) DesiredState {
 		_, snap, err := mergeConfigDocument(cfgSnapshot{}, ConfigWrite{
 			HomeID: &in.HomeID, InterfaceModuleID: &module, OfflineScheduleEnabled: cfgPtr(false),
-		}, nil, true)
+		}, nil, KindThermostat)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -268,5 +274,164 @@ func TestThermostatLearnsModuleFromCachedDocument(t *testing.T) {
 	}
 	if got := stale.UnknownInterfaceModules(); len(got) != 1 {
 		t.Errorf("unknown modules = %v, want the thermostat", got)
+	}
+}
+
+// TestThermostatKeepsItsModuleAgainstAReport: a report of another id is a
+// thermostat that has not applied the id freedo serves, so freedo keeps the id,
+// warns, and queues the re-read again. A report of the held id queues nothing.
+func TestThermostatKeepsItsModuleAgainstAReport(t *testing.T) {
+	in := synthInstall(t)
+	ru, _ := synthDevices(t, in)
+	e := NewEmu(in.EmuConfig(), nil)
+	e.OnFrame(moduleReport(t, in, ru, 71, 0x7a01))
+	drainQueue(t, e, ru)
+	etag := append([]byte(nil), e.cfgDoc[hexEUI(ru)].etag...)
+
+	e.OnFrame(moduleReport(t, in, ru, 71, 0x7a02))
+	if total, _ := rereadQueue(e, ru); total != 0 || len(e.InterfaceModuleIssues()) != 0 {
+		t.Errorf("a report of the held id queued %d downlinks, issues %v, want none", total, e.InterfaceModuleIssues())
+	}
+
+	e.OnFrame(moduleReport(t, in, ru, 80, 0x7a03))
+	if got := servedModules(e, ru); len(got) != 1 || got[0] != "0047" || !bytes.Equal(e.cfgDoc[hexEUI(ru)].etag, etag) {
+		t.Errorf("served 015d = %v after a report of 80, want 0047 under the same ETag", got)
+	}
+	if total, rereads := rereadQueue(e, ru); total != 1 || rereads != 1 {
+		t.Errorf("queue = %d downlinks, %d re-read triggers, want the one trigger", total, rereads)
+	}
+	if issues := e.InterfaceModuleIssues(); len(issues) != 1 || issues[0].Module != 80 || issues[0].Refused {
+		t.Errorf("issues = %+v, want one warning for 80", issues)
+	}
+	if e.ExportDesiredState().InterfaceModule[hexEUI(ru)] != 71 {
+		t.Error("the held id moved")
+	}
+}
+
+// configGETWith sends a d/config GET of block num with etag in option 4, none
+// when etag is nil.
+func configGETWith(t *testing.T, in *Install, e *EmuState, dev []byte, mid uint16, num int, etag []byte) *CoAPMessage {
+	t.Helper()
+	options := []CoAPOption{{Num: 23, Val: []byte{byte(num<<4 | 3)}}}
+	if etag != nil {
+		options = append(options, CoAPOption{Num: 4, Val: etag})
+	}
+	raw := synthDeviceUplink(t, in, dev, CoAPReq{
+		Type: "CON", Code: "0.01", MID: mid, Token: []byte{0x21},
+		Path: []string{"d", "RU0000000001", "config"}, Options: options,
+	})
+	return synthAnswer(t, in, e.OnFrame(raw), mid)
+}
+
+// TestThermostatWithoutModuleKeepsItsStoreOnAnETagGET: every 2.05 of d/config
+// wipes the thermostat's config store (the attribute 016c write at 0x1e532)
+// and then writes the tags of the body, so a 2.05 without 015d erases the id the
+// thermostat holds. A GET with an ETag therefore gets 2.03 with that ETag and no
+// body while freedo does not know the id: the store stays and the uplink gate
+// opens. A GET with no ETag has nothing to keep and gets the document without
+// 015d. A later block of a transfer is not answered 2.03.
+func TestThermostatWithoutModuleKeepsItsStoreOnAnETagGET(t *testing.T) {
+	in := synthInstall(t)
+	ru, _ := synthDevices(t, in)
+	e := NewEmu(in.EmuConfig(), nil)
+	stale := []byte{0xde, 0xad, 0xbe, 0xef}
+
+	got := configGETWith(t, in, e, ru, 0x7c01, 0, stale)
+	if et, ok := got.Option(4); got.Code != "2.03" || len(got.Payload) != 0 || !ok || !bytes.Equal(et.Val, stale) {
+		t.Fatalf("GET with an ETag = %s with %d bytes and ETag %x, want 2.03, no body, the ETag echoed", got.Code, len(got.Payload), et.Val)
+	}
+	if _, ok := e.cfgDoc[hexEUI(ru)]; ok {
+		t.Error("the 2.03 left a held document")
+	}
+	if got := configGETWith(t, in, e, ru, 0x7c02, 0, nil); got.Code != "2.05" {
+		t.Errorf("GET with no ETag = %s, want 2.05", got.Code)
+	} else if _, ok := tlvU16(parseTLVList(got.Payload), interfaceModuleTag); ok {
+		t.Error("the document of a GET with no ETag carries 015d")
+	}
+	if got := configGETWith(t, in, e, ru, 0x7c03, 1, stale); got.Code == "2.03" {
+		t.Error("a later block with an ETag was answered 2.03")
+	}
+
+	e.OnFrame(moduleReport(t, in, ru, 71, 0x7c04))
+	got = configGETWith(t, in, e, ru, 0x7c05, 0, stale)
+	if v, ok := tlvU16(parseTLVList(got.Payload), interfaceModuleTag); got.Code != "2.05" || !ok || v != 71 {
+		t.Errorf("GET with the stale ETag after the id is learned = %s, 015d=%d (present=%t), want 2.05 with 71", got.Code, v, ok)
+	}
+}
+
+// TestThermostatRereadAfterAReportIsRateLimited: a thermostat whose store
+// matches the served ETag answers each trigger with 2.03, so a stream of reports
+// of another id must not queue a trigger each: one in 10 minutes at most.
+func TestThermostatRereadAfterAReportIsRateLimited(t *testing.T) {
+	in := synthInstall(t)
+	ru, _ := synthDevices(t, in)
+	now := time.Date(2026, 1, 5, 5, 0, 0, 0, time.UTC)
+	cfg := in.EmuConfig()
+	cfg.Now = func() time.Time { return now }
+	e := NewEmu(cfg, nil)
+	e.OnFrame(moduleReport(t, in, ru, 71, 0x7d01))
+	drainQueue(t, e, ru)
+
+	triggers := func(mid uint16) int {
+		e.DropQueue(hexEUI(ru))
+		e.OnFrame(moduleReport(t, in, ru, 80, mid))
+		total, _ := rereadQueue(e, ru)
+		return total
+	}
+	if n := triggers(0x7d02); n != 1 {
+		t.Fatalf("first differing report queued %d downlinks, want the trigger", n)
+	}
+	now = now.Add(9 * time.Minute)
+	if n := triggers(0x7d03); n != 0 {
+		t.Errorf("a differing report after 9 minutes queued %d downlinks, want none", n)
+	}
+	now = now.Add(time.Minute)
+	if n := triggers(0x7d04); n != 1 {
+		t.Errorf("a differing report after 10 minutes queued %d downlinks, want the trigger", n)
+	}
+}
+
+// TestRestoreThatChangesTheModuleWarnsAndQueuesTheReread: a restore that serves
+// another id than the live one rebuilds the document under the ETag of the
+// restored one, which moves nothing. The restore warns with both ids and queues
+// the re-read trigger at once.
+func TestRestoreThatChangesTheModuleWarnsAndQueuesTheReread(t *testing.T) {
+	in := synthInstall(t)
+	ru, _ := synthDevices(t, in)
+	backup := NewEmu(in.EmuConfig(), nil)
+	backup.OnFrame(moduleReport(t, in, ru, 80, 0x7e01))
+
+	live := NewEmu(in.EmuConfig(), nil)
+	dev, err := in.Resolve("RU0000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := live.SetInterfaceModule(dev, 71, nil); err != nil {
+		t.Fatal(err)
+	}
+	drainQueue(t, live, ru)
+	if err := live.RestoreDesiredState(backup.ExportDesiredState()); err != nil {
+		t.Fatal(err)
+	}
+	if got := servedModules(live, ru); len(got) != 1 || got[0] != "0050" {
+		t.Fatalf("served 015d after the restore = %v, want 0050", got)
+	}
+	issues := live.InterfaceModuleIssues()
+	if len(issues) != 1 || issues[0].Refused || !strings.Contains(issues[0].Reason, "from 71 to 80") {
+		t.Errorf("issues = %+v, want a warning naming 71 and 80", issues)
+	}
+	if total, rereads := rereadQueue(live, ru); total != 1 || rereads != 1 {
+		t.Errorf("queue = %d downlinks, %d re-read triggers, want the one trigger", total, rereads)
+	}
+
+	// A restore of the same id warns about nothing and queues nothing.
+	same := NewEmu(in.EmuConfig(), nil)
+	same.OnFrame(moduleReport(t, in, ru, 80, 0x7e02))
+	drainQueue(t, same, ru)
+	if err := same.RestoreDesiredState(backup.ExportDesiredState()); err != nil {
+		t.Fatal(err)
+	}
+	if total, _ := rereadQueue(same, ru); total != 0 || len(same.InterfaceModuleIssues()) != 0 {
+		t.Errorf("a restore of the same id queued %d downlinks, issues %v, want none", total, same.InterfaceModuleIssues())
 	}
 }

@@ -62,8 +62,9 @@ The integration and the options of the add-on have English, Italian, German and 
 | binary_sensor Fallback | zone | `/api/health` `zoneFallback` |
 | binary_sensor Low battery, Fault, Communication warning, Connectivity | device | `/api/health` `devices[]` (`commsWarnings`) |
 | binary_sensor Valve warning | valve | `/api/health` `devices[]` `deviceWarnings` |
-| binary_sensor Boiler fault | hub | `/api/boiler` `Fault`, `FaultCodes` |
-| event Alert | hub | `/api/health` `devices[]` `lowBattery`, `fault`, `deviceWarnings`, `offline`, `/api/boiler` `Fault`, `FaultCodes` |
+| binary_sensor Boiler fault | hub | `/api/boiler` `Fault`, `FaultCodes`, `DiagnosticCode` |
+| binary_sensor Boiler data not updated | hub | `/api/boiler` `DataStale` |
+| event Alert | hub | `/api/health` `devices[]` `lowBattery`, `fault`, `deviceWarnings`, `offline`, `/api/health` `alerts[]` `heatDemandLost`, `/api/boiler` `Fault`, `FaultCodes`, `DiagnosticCode` |
 | sensor Battery, Battery voltage | device | `/api/nodes` `BatteryPct`, `/api/health` `batteryMV` |
 | sensor Firmware version, Temperature, Humidity | device | `/api/nodes` `Telemetry` `fw_run_version`, `TempC`, `HumidityPct` |
 | sensor Heating demand | heating zone | `/api/zones` `demand` `DemandPct` |
@@ -95,6 +96,12 @@ The integration and the options of the add-on have English, Italian, German and 
 | select Temperature source | heating zone | the temperature sensors of Home Assistant, `/api/install/devices`, `/api/zones` `declared[].measuringDevice`, `/api/install/zones` `owner`; writes `PUT /api/install/zones/{n}/measuring`, `PATCH /api/install/zones/{n}` (`owner`) and the options |
 | sensor Temperature source state | heating zone | `/api/zones` `declared[].externalTemp`, `/api/install/zones` `owner` |
 | select Profile | hub | `/api/presets` `id`, `name`, `active`; writes `POST /api/presets/{id}/activate` |
+
+A plant with no boiler connection (`GET /api/install` `no_boiler`) gets none of the boiler, flow
+limit, energy and gas entities of the table, and the event Alert raises no boiler fault. The
+integration reloads when the option changes, and the reload removes the entities that an earlier
+setup built. The sensor Outdoor temperature is one of them: a blueprint that reads it needs the
+outdoor sensor of Home Assistant instead.
 
 ### Profiles
 
@@ -307,9 +314,9 @@ hub, so both do not record the same reading.
   `GET /api/zones`.
 - Binary sensor Communication warning is on while the device shows a radio link
   warning. The attribute `warnings` lists them: `noNeighbour` and
-  `noConfigAnswer`. These are the link bits of the fault word. They clear
-  when the link recovers and are not a Fault. A daemon that sends no
-  `commsWarnings` gets no sensor.
+  `noConfigAnswer`, the link bits of the fault word. They clear when the link
+  recovers and are not a Fault. A daemon that sends no `commsWarnings` gets no
+  sensor.
 - Binary sensor Fault is on while the device reports a fault. The attribute
   `faults` lists the names the daemon gives, for example `stall`, and
   `fault_word` holds the raw word. `docs/API.md` lists the names.
@@ -327,7 +334,7 @@ hub, so both do not record the same reading.
   15 minutes. Only a valve has a child lock: the node view reports `ChildLock`
   as null on other devices, and they get no switch. A valve that belongs to no
   zone gets no switch either.
-- Button Identify makes the valve or the wall thermostat signal itself; the thermostat shows "Hi!". Button Calibrate motor starts
+- Button Identify makes the valve, wall thermostat or wireless sensor signal itself; the thermostat and sensor show "Hi!". Button Calibrate motor starts
   the motor calibration, a full stroke of the valve. A 2.xx answer of the valve
   does not guarantee the stroke: the valve drops the request in silence in some
   states.
@@ -489,12 +496,26 @@ the devices with their kind, label and serial.
 - Binary sensor Boiler fault is on while the last report of the boiler holds a
   fault (`Fault` of `GET /api/boiler`), and unknown before a report. A fault can
   come without a code. The attribute `codes` lists the known codes
-  (`FaultCodes`). They are the codes of the boiler maker: the manual of the
-  boiler gives their meaning, and freedo gives none.
+  (`FaultCodes`) and the attribute `diagnostic_code` holds the diagnostic code
+  of the report (`DiagnosticCode`, none when the report holds none). They are
+  the codes of the boiler maker: the manual of the boiler gives their meaning,
+  and freedo gives none.
+- Binary sensor Boiler data not updated is on while a circuit demands heat and
+  the boiler data did not change for 70 minutes (`DataStale` of
+  `GET /api/boiler`). The boiler is silent or frozen: check the boiler. It is
+  unknown for a daemon that does not send the flag. It is no radio link
+  problem: the Communication warning sensors do not show it.
 - Event Alert, on the hub device, raises one event when an alert starts:
-  `low_battery`, `device_fault`, `valve_warning`, `device_offline` or
-  `boiler_fault`. The event attributes are `room`, `device` and `details` (the
-  fault names, the warning names or the boiler codes).
+  `low_battery`, `device_fault`, `valve_warning`, `device_offline`,
+  `boiler_fault` or `heat_demand_lost`. The event attributes are `room`,
+  `device` and `details` (the fault names, the warning names, the boiler codes,
+  the last one as `diagnostic <code>` when the report holds a diagnostic code,
+  or the rooms of `heat_demand_lost`).
+- The alert `heat_demand_lost` starts while a wall thermostat no longer observes
+  the heat demand of one or more rooms, so the boiler does not follow them
+  (`heatDemandLost` in `alerts[]` of `GET /api/health`). The daemon reboots the
+  thermostat by itself, at most once per 2 hours. The `details` hold the names
+  of those rooms, or the room number for a room that has no name.
 - The alerts that hold when the integration starts raise no event, and an alert
   raises no second event while it holds. So a restart or a reload repeats
   nothing. The alerts of one poll go out one second apart, because a trigger on
@@ -540,13 +561,14 @@ the devices with their kind, label and serial.
   keeps the control hidden while its target is empty (off, open window, away),
   as before.
 - A new target temperature sends `POST /api/zones/{n}/setpoint` with
-  `{"setpointC": t, "mode": "manual"}`. The daemon writes the zone to its
+  `{"setpointC": t, "mode": "manual"}`, or with the end rule of Configure >
+  Changes from Home Assistant. The daemon writes the zone to its
   demand reporter, as the commercial coordinator does. A target outside
   5..25 C is clamped to that range, which the daemon accepts on the corrected
   scale.
 - `climate.set_temperature` with `hvac_mode` `auto` or `off` sets that mode
   and does not apply the temperature: the program sets the target on `auto`,
-  and `off` has none. With `hvac_mode` `heat` it sets the manual overlay.
+  and `off` has none. With `hvac_mode` `heat` it sets the overlay.
 - A device applies a write at its next wake-up. The entity shows the requested
   value until the daemon reports it, for at most 15 minutes. A change to
   `auto` or `off` or a boost drops the requested target.
@@ -709,7 +731,7 @@ take no target.
 
 ## Configure
 
-Configure of the integration opens a menu of two branches.
+Configure of the integration opens a menu of three branches.
 
 - Rooms lists the heating rooms and opens the page of one: see Rooms.
 - Outdoor temperature maps the outdoor temperature sensor. The integration
@@ -719,6 +741,33 @@ Configure of the integration opens a menu of two branches.
   converted. A state that is `unavailable`, `unknown` or not a number is not
   sent. A value outside -60..60 C is not sent, because the daemon rejects it.
   Saving a changed sensor reloads the integration.
+- Changes from Home Assistant sets the end rule of a room temperature that
+  `climate.set_temperature` or `climate.set_hvac_mode` `heat` sets, as a
+  thermostat card, a voice assistant or an automation does. Those actions carry
+  no end rule. The default is `manual`. `timer` takes a length of 1 minute to
+  7 days. The rules are those of `freedo.set_overlay`, which keeps its own
+  `end_rule`. Hot water is not affected. Saving reloads the integration.
+
+### Import from tado
+
+The options entry "Import from tado" copies the setup of a tado account to freedo:
+
+1. Open the link, log in on the tado website and confirm the code. Then submit the form.
+2. Select the home, if the account has more than one.
+3. Select the rooms. The table shows the temperature range of each schedule, and the freedo room that has
+   the same name. The import replaces the schedule and the settings of such a room, so it is not
+   selected at the start. New rooms are.
+
+The import takes the time zone, the room name, the active schedule, window detection, early start, the end
+rule of a change on a device, and the away temperature if the cloud does not adjust it by itself. It does
+not take devices, their offset, child lock or orientation, the circuits, the boiler settings and the
+schedules that are not active. Location based blocks become normal blocks.
+
+- freedo reads the cloud only, and changes nothing there. It sees no password. The login exists during the
+  dialog and is not stored. The daemon gets no login.
+- The read takes about five requests for each room. tado limits the requests of an account for each day.
+- Pair the devices afterwards, one by one. A device that joins a room receives its schedule. Until then,
+  the room does not heat through freedo.
 
 ### Rooms
 
@@ -831,7 +880,7 @@ chooses it. The API field is `owner` of `GET /api/install/zones`.
 | Source | `owner` | Who regulates the room | Role of the valve sensor | What freedo writes to the devices | Radio and battery | State on air |
 |---|---|---|---|---|---|---|
 | A device of the room (a valve or the wall thermostat) | `device` | The valve, on its own sensor. freedo answers 409 to a pushed reading. | Drives the regulation. | Only the manual offset. | No extra traffic. | Default. |
-| The Home Assistant thermometer | `coordinator` | freedo, on the thermometer while its reading is fresh. The valves follow its demand. | Drives the regulation only while the thermometer has no fresh reading: freedo then regulates on the measuring device. | The measure of the room, pushed to each member every minute. | The wall thermostat observes freedo on `/z<N>`, one registration per room. | Runs on one plant on six rooms, one with the wall thermostat and two with two valves, |
+| The Home Assistant thermometer | `coordinator` | freedo, on the thermometer while its reading is fresh. The valves follow its demand. | Drives the regulation only while the thermometer has no fresh reading: freedo then regulates on the measuring device. | The measure of the room, pushed to each member every minute. | The wall thermostat observes freedo on a two-digit path (`/z01` to `/z99`), one registration per room. | Runs on one plant on six rooms, one with the wall thermostat and two with two valves. |
 
 A Home Assistant automation or Better Thermostat can correct the reading of a
 valve through the number Offset.
@@ -1026,7 +1075,7 @@ select Create automation and fill the inputs. The blueprint needs Home Assistant
 |---|---|---|
 | Alert event | none | The freedo event entity Alert. |
 | Send to | none | The `notify` entities that get the notification, for example the one of a phone with the Home Assistant app. |
-| Alerts | all | Low battery, Device fault, Valve warning, Device offline, Boiler fault. Keep at least one: with none the automation does not load. |
+| Alerts | all | Low battery, Device fault, Valve warning, Device offline, Boiler fault, Heat demand lost. Keep at least one: with none the automation does not load. |
 | Window sensors | none | Optional. The freedo Window sensors of the rooms to watch. |
 | Open for | 30 minutes | A window stays open for this time before its notification. |
 | Rooms | none | Optional, for the reminder Warmer outside. The freedo climate entities of the rooms to watch. |

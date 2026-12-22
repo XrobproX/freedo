@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boilerFaults, burnerHours, burnerState, canSetFlow, flowDrivers, flowInRange, outsideTemp } from '../src/lib/boiler.ts';
+import { boilerDataStale, boilerFaultAlert, boilerFaultLine, boilerFaults, burnerHours, burnerState, canSetFlow, flowDrivers, flowInRange, outsideTemp, reportUnix } from '../src/lib/boiler.ts';
 import type { Boiler, FlowCircuit } from '../src/lib/types.ts';
 
 describe('flow limit drivers', () => {
@@ -95,6 +95,42 @@ describe('the fault of the boiler', () => {
 	});
 });
 
+describe('the boiler fault alert of the boiler view', () => {
+	it('is null while the boiler holds no fault or has not reported', () => {
+		expect(boilerFaultAlert(null)).toBeNull();
+		expect(boilerFaultAlert({ Fault: null, FaultCodes: null, DiagnosticCode: null })).toBeNull();
+		expect(boilerFaultAlert({ Fault: false, FaultCodes: [], DiagnosticCode: 1234 })).toBeNull();
+	});
+
+	it('carries the fault codes and the diagnostic code', () => {
+		expect(boilerFaultAlert({ Fault: true, FaultCodes: [10], DiagnosticCode: 1234 })).toEqual({ codes: [10], diagnosticCode: 1234 });
+	});
+
+	it('is a fault with no code when the report names none', () => {
+		expect(boilerFaultAlert({ Fault: true, FaultCodes: [], DiagnosticCode: null })).toEqual({ codes: [], diagnosticCode: null });
+	});
+});
+
+describe('the stale boiler data flag of the boiler view', () => {
+	it('is the flag the daemon sets', () => {
+		expect(boilerDataStale(null)).toBe(false);
+		expect(boilerDataStale({ DataStale: false })).toBe(false);
+		expect(boilerDataStale({ DataStale: true })).toBe(true);
+	});
+});
+
+describe('the boiler fault line', () => {
+	const diagnostic = (code: number) => `diagnostic code ${code}`;
+
+	it('names the codes and the diagnostic code', () => {
+		expect(boilerFaultLine({ codes: [10, 12], diagnosticCode: 1234 }, 'Boiler fault', diagnostic)).toBe('Boiler fault: 10, 12 (diagnostic code 1234)');
+	});
+
+	it('names a fault with no code and no diagnostic code', () => {
+		expect(boilerFaultLine({ codes: [], diagnosticCode: null }, 'Boiler fault', diagnostic)).toBe('Boiler fault');
+	});
+});
+
 describe('the outdoor temperature', () => {
 	const boiler = (OutsideC: number | null, outdoor: Boiler['flowLimit']['outdoor']) =>
 		({ OutsideC, flowLimit: { outdoor } }) as Pick<Boiler, 'OutsideC' | 'flowLimit'>;
@@ -110,5 +146,31 @@ describe('the outdoor temperature', () => {
 	it('is unknown with a stale reading or none', () => {
 		expect(outsideTemp(boiler(null, { tempC: 24.7, ageSec: 7200, stale: true }))).toBeNull();
 		expect(outsideTemp(boiler(null, null))).toBeNull();
+	});
+});
+
+describe('the age of the boiler data', () => {
+	const boiler = (over: Partial<Boiler>) => over as Boiler;
+
+	it('reads the time of a report', () => {
+		const b = boiler({ ReportAt: '2026-01-02T03:04:05Z', CircuitDemandAt: '2026-01-02T01:04:05Z' });
+		expect(reportUnix(b.ReportAt)).toBe(Date.UTC(2026, 0, 2, 3, 4, 5) / 1000);
+		expect(reportUnix(b.CircuitDemandAt)).toBe(Date.UTC(2026, 0, 2, 1, 4, 5) / 1000);
+	});
+
+	it('is absent before a report, where the daemon sends null', () => {
+		const b = boiler({ ReportAt: null, CircuitDemandAt: null });
+		expect(reportUnix(b.ReportAt)).toBeNull();
+		expect(reportUnix(b.CircuitDemandAt)).toBeNull();
+	});
+
+	it('is absent with an older daemon, which sends no field', () => {
+		const b = boiler({});
+		expect(reportUnix(b.ReportAt)).toBeNull();
+		expect(reportUnix(b.CircuitDemandAt)).toBeNull();
+	});
+
+	it('is absent for a text that is no time', () => {
+		expect(reportUnix('soon')).toBeNull();
 	});
 });

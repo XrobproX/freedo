@@ -9,6 +9,7 @@ import pytest
 
 from model import (
     ALERT_BOILER_FAULT,
+    ALERT_HEAT_DEMAND_LOST,
     OFFSET_MODES,
     active_alerts,
     boiler_energy,
@@ -35,6 +36,7 @@ from model import (
     room_temp_zones,
     schedule_payload,
     schedule_programs,
+    setpoint_end_rule,
     window_payload,
     window_zones,
     zone_boost,
@@ -287,6 +289,24 @@ def test_offline_schedule():
     # No installation (503 read as {}) or a field of another type: unknown.
     assert parse(HEALTH, ZONES, NODES, BOILER, HOME, INSTALL_ZONES, {}).offline_schedule is None
     assert parse(HEALTH, ZONES, NODES, BOILER, HOME, None, {"offline_schedule": 1}).offline_schedule is None
+
+
+@pytest.mark.parametrize(
+    ("rule", "seconds", "expected"),
+    [
+        (None, None, ("manual", None)),
+        ("bogus", None, ("manual", None)),
+        ("until_next", 600, ("until_next", None)),
+        ("until_auto_change", None, ("until_auto_change", None)),
+        ("timer", 5400, ("timer", 5400)),
+        ("timer", None, ("timer", 3600)),
+        ("timer", 59, ("timer", 3600)),
+        ("timer", 7 * 24 * 3600 + 1, ("timer", 3600)),
+        ("timer", True, ("timer", 3600)),
+    ],
+)
+def test_setpoint_end_rule(rule, seconds, expected):
+    assert setpoint_end_rule(rule, seconds) == expected
 
 
 def test_zone_overlay_rule():
@@ -887,6 +907,8 @@ def test_device_zones():
         ({}, None),
         ({"Fault": False, "FaultCodes": [], "DiagnosticCode": 291}, None),
         ({"Fault": True, "FaultCodes": [42, 133]}, ["42", "133"]),
+        ({"Fault": True, "FaultCodes": [42], "DiagnosticCode": 291}, ["42", "diagnostic 291"]),
+        ({"Fault": True, "FaultCodes": [], "DiagnosticCode": None}, []),
         ({"Fault": True, "FaultCodes": []}, []),
     ],
 )
@@ -894,3 +916,40 @@ def test_boiler_fault_alert_follows_fault(boiler, alert):
     d = parse(HEALTH, ZONES, NODES, dict(BOILER, **boiler), HOME)
     got = active_alerts(d).get((ALERT_BOILER_FAULT, ""))
     assert (got["details"] if got else None) == alert
+
+
+def test_boiler_fault_alert_needs_a_boiler():
+    # A plant with no boiler connection raises no boiler fault, whatever the
+    # last report of the thermostat holds.
+    boiler = dict(BOILER, Present=True, Fault=True, FaultCodes=[291])
+    d = parse(HEALTH, ZONES, NODES, boiler, HOME, settings=dict(INSTALL, no_boiler=True))
+    assert (ALERT_BOILER_FAULT, "") not in active_alerts(d)
+    d = parse(HEALTH, ZONES, NODES, boiler, HOME, settings=dict(INSTALL, no_boiler=False))
+    assert (ALERT_BOILER_FAULT, "") in active_alerts(d)
+
+
+LOST ={"device": "RU0000000001", "short": "cccc", "label": "Hall", "alerts": ["heatDemandLost"],
+        "zones": [1, 2, 7]}
+
+
+def test_heat_demand_lost_alert_names_the_rooms():
+    d = parse(dict(HEALTH, alerts=[LOST]), ZONES, NODES, BOILER, HOME, install_devices=INSTALL_DEVICES)
+    got = active_alerts(d)[(ALERT_HEAT_DEMAND_LOST, "cccc")]
+    # Zone 7 is not declared: its number stands for its name.
+    assert got["details"] == ["Living", "Bedroom", "7"]
+    assert got["device"] == "Hall (RU0000000001)"
+    assert got["room"] == "DHW"
+
+
+def test_heat_demand_lost_alert_keeps_other_names_apart():
+    other = dict(LOST, alerts=["lowBattery", "setInterfaceModule"])
+    d = parse(dict(HEALTH, alerts=[other]), ZONES, NODES, BOILER, HOME)
+    assert (ALERT_HEAT_DEMAND_LOST, "cccc") not in active_alerts(d)
+    d = parse(dict(HEALTH, alerts=[dict(LOST, alerts=["boilerFault", "heatDemandLost"])]), ZONES, NODES, BOILER, HOME)
+    assert (ALERT_HEAT_DEMAND_LOST, "cccc") in active_alerts(d)
+
+
+def test_heat_demand_lost_alert_clears_with_the_entry():
+    for health in (HEALTH, dict(HEALTH, alerts=[]), dict(HEALTH, alerts=None)):
+        d = parse(health, ZONES, NODES, BOILER, HOME)
+        assert (ALERT_HEAT_DEMAND_LOST, "cccc") not in active_alerts(d)

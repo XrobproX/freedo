@@ -175,7 +175,7 @@ type Action struct {
 
 // JobKind names what the action sends, for the per-kind counters of the health:
 // measure, notify, zone_relay, reply, ra, echo, fw, fw_state, get, command,
-// rewrite, identify, config, auth, pair or other. A queued downlink is named by
+// rewrite, identify, config, auth, pair, extui or other. A queued downlink is named by
 // its queue kind. The zone queue holds the notifications to an observer and the
 // relayed requests of other devices, and a get is a firmware state read or any
 // other read.
@@ -207,6 +207,8 @@ func (a Action) JobKind() string {
 		return "command"
 	case "rewrite", "identify", "config", "auth", "pair":
 		return a.Job
+	case extuiAutoKind:
+		return "extui"
 	}
 	return "other"
 }
@@ -265,13 +267,22 @@ type NodeState struct {
 	fault       bool
 	diagCode    *uint16
 	// hvacMonAt is when the last hvac/mon report arrived, zero before one.
-	hvacMonAt time.Time
+	// hvacChangedAt is when a report last changed a value of the boiler bus. It
+	// does not survive a restart.
+	hvacMonAt     time.Time
+	hvacChangedAt time.Time
+	// circuitDemandAt is when the last report carrying 4080 arrived, zero before
+	// one. It does not survive a restart, and neither does the demand.
+	circuitDemandAt time.Time
 	// tempAt is when the last report carrying 012d arrived, zero before one.
 	tempAt time.Time
 
 	// battery holds the tag 0162 readings of the last BatteryWindow.
 	battery    []batteryReading
 	lowBattery bool
+	// motorLowVoltage marks a valve whose fault word reported a low voltage
+	// under motor load. It does not survive a restart.
+	motorLowVoltage bool
 }
 
 // SetpointParams is a queued "set temperature" downlink.
@@ -426,6 +437,14 @@ type EmuStats struct {
 	// PairingKeyFrames counts the frames that failed the network key and
 	// verified under PairingKey while the pair window was open.
 	PairingKeyFrames int
+	// ZoneMeasureUnanswered counts the zone measures that a device acked at MAC
+	// level and did not answer in the follow window.
+	ZoneMeasureUnanswered int
+	// ZoneMeasureLate counts the late 2.05 answers taken for a zone measure that
+	// had ended its round.
+	ZoneMeasureLate int
+	// ZoneMeasureBusy counts the zone measures that a device answered 5.03.
+	ZoneMeasureBusy int
 }
 
 // queuedDownlink is one pending command to a device. The CoAP datagram is built
@@ -463,13 +482,24 @@ type queuedDownlink struct {
 	zoneBlock bool
 	zone      int
 	mark      uint64 // zone block writes only: its place in the order they were queued
-	dbg2      []TLV  // d/dbg2/tlvs records, patched into the served d/config on delivery
-	childLock *bool  // the d/lock state the write sets, recorded on delivery
+	// staleRewrite marks the automatic rewrite that answers a stale report of a
+	// member. A device overlay drops it even when it is on the air.
+	staleRewrite bool
+	// held is the heating block of heldZone that a PUT z/s relayed to the target
+	// carries. The target holds it once its 2.04 arrives.
+	held      map[string][]byte
+	heldZone  int
+	dbg2      []TLV // d/dbg2/tlvs records, patched into the served d/config on delivery
+	childLock *bool // the d/lock state the write sets, recorded on delivery
 	// endsTimer and endsTimerGen name the overlay deadline the write ends when
 	// the node takes it. A write the node never takes leaves the overlay, and
 	// its deadline, running.
 	endsTimer    string
 	endsTimerGen uint64
+	// armsTimer and armsTimerGen name the deadline the write armed. The write
+	// closes it when the node refuses the write (closeRefusedTimer).
+	armsTimer    string
+	armsTimerGen uint64
 }
 
 type activeGet struct {
@@ -484,6 +514,9 @@ type activeGet struct {
 	// need a new POST, so an answer with more blocks ends the exchange under
 	// DebugStatsMoreBlocks.
 	post bool
+	// extuiRead marks the z/extui read that ReadExtui queued. A read of the
+	// same resource through the API carries no mark and queues no write.
+	extuiRead bool
 }
 
 type heatingBlock struct {
@@ -631,10 +664,15 @@ type EmuState struct {
 	cfgDoc map[string]cfgSnapshot
 	// moduleID holds, per wall thermostat (wire EUI hex), the interface module
 	// id (tag 015d) it reported itself, and moduleLearned a value the owner has
-	// not persisted yet. moduleIssue holds the last refused or suspicious id.
+	// not persisted yet. moduleCleared marks the thermostats whose id the
+	// operator cleared. moduleSource holds where each id came from, for the run
+	// only, and rereadAt when a differing report last queued the re-read trigger. moduleIssue holds the last refused or suspicious id.
 	// withheldLogged marks the devices whose d/config GET was already logged as
 	// answered without a document.
 	moduleID       map[string]uint16
+	moduleCleared  map[string]bool
+	moduleSource   map[string]string
+	rereadAt       map[string]time.Time
 	moduleIssue    map[string]InterfaceModuleIssue
 	moduleLearned  bool
 	withheldLogged map[string]bool
@@ -675,12 +713,24 @@ type EmuState struct {
 	// the coordinator owns, and ownerSeen the zone-plane requests devices
 	// addressed to us for those zones. See zone_owner.go.
 	ownedMeasure map[int][]byte
-	ownerSeen    []OwnerRequest
+	// sentMeasures keeps the recent zone measures of each node, to take a late
+	// answer (zone_measure.go).
+	sentMeasures map[string][]sentMeasure
+	// measureStreaks counts the rounds in a row that a member acked with no
+	// answer. measureSilence holds the changes that the daemon has not taken.
+	measureStreaks map[measureStreak]int
+	measureSilence []MeasureSilence
+	ownerSeen      []OwnerRequest
 	// zoneObservers holds the observe registrations of the z/p of each owned
 	// zone, keyed by the wire EUI hex of the requester.
 	zoneObservers map[int]map[string]*zoneObserver
-	circuitRep    map[int]*demandReport
-	obsRoles      map[string][]NodeTableRec
+	// sentNotifies keeps the recent notifications of each requester, by wire
+	// EUI hex, to match an RST to its zone and token. observerEvents holds
+	// the lost and found changes that the daemon has not taken.
+	sentNotifies   map[string][]sentNotify
+	observerEvents []ObserverEvent
+	circuitRep     map[int]*demandReport
+	obsRoles       map[string][]NodeTableRec
 	// zoneFallback holds the last 6460 of each zone and fallbackEvents the
 	// fallback changes the daemon has not taken yet. See fallback.go.
 	zoneFallback   map[int]*fallbackState
@@ -697,6 +747,12 @@ type EmuState struct {
 	utcPushedAt time.Time
 	boostTimers map[string]boostTimer
 	timerGen    uint64 // stamps each armed timer, so a write ends only the one it saw
+	// timerRereadAt holds, per node, when a refused timer write last queued or
+	// found queued the re-read trigger.
+	timerRereadAt map[string]time.Time
+	timerRefusals []TimerRefusal
+	errReports    []ErrReport
+	errReportSeen map[string]errReportMark
 	// fwLock holds the devices a firmware upload owns, fwReply the terminal
 	// answer of each device's last d/fw exchange, and fwPut and fwGet the last
 	// fw/state each device PUT on its own or answered to our GET. fwSeq orders
@@ -712,6 +768,12 @@ type EmuState struct {
 	fwChanged bool
 	fwReads   map[string]bool
 	fwReadAt  time.Time
+	// extuiReads marks the devices that the z/extui read of this run already
+	// asked, extuiAsks those of them that have no answer yet, extuiReadAt spaces
+	// two reads. See extui_read.go.
+	extuiReads  map[string]bool
+	extuiAsks   map[string]extuiAsk
+	extuiReadAt time.Time
 	// serialSeen holds the serial noted for each device in this run, and
 	// serialLearned the ones the owner has not taken yet. See serial_learn.go.
 	serialSeen    map[string]string
@@ -728,6 +790,11 @@ type EmuState struct {
 	zoneStateReports []ZoneStateReport
 	// heldOverlays holds the device overlay each zone took and has not ended.
 	heldOverlays map[int]heldOverlay
+	// heldBlocks holds, per member wire EUI and zone, the heating block the member
+	// last confirmed, and staleVerdicts the verdict of each z/s report by source
+	// and MID. See zone_echo.go.
+	heldBlocks    map[string]map[string][]byte
+	staleVerdicts map[string]staleVerdict
 	// home is the state of the whole home and schedC the setpoint the weekly
 	// program holds in each zone. The daemon owns both and pushes them here with
 	// SetHomeState; every z/s write the emulator builds stamps them. homeSet
@@ -813,6 +880,10 @@ func NewEmu(cfg EmuConfig, log *UnhandledLogger) *EmuState {
 		offlineSched:   map[string]bool{},
 		cfgDoc:         map[string]cfgSnapshot{},
 		moduleID:       map[string]uint16{},
+		moduleCleared:  map[string]bool{},
+		moduleSource:   map[string]string{},
+		rereadAt:       map[string]time.Time{},
+		timerRereadAt:  map[string]time.Time{},
 		moduleIssue:    map[string]InterfaceModuleIssue{},
 		sessions:       map[string]issuedSession{},
 		withheldLogged: map[string]bool{},
@@ -821,9 +892,12 @@ func NewEmu(cfg EmuConfig, log *UnhandledLogger) *EmuState {
 		zoneState:      map[string][]byte{},
 		zoneWrites:     map[int]deliveredWrite{},
 		heldOverlays:   map[int]heldOverlay{},
+		heldBlocks:     map[string]map[string][]byte{},
+		staleVerdicts:  map[string]staleVerdict{},
 		zoneProxyPend:  map[midKey]*zoneProxyWait{},
 		zoneRep:        map[int]*demandReport{},
 		ownedMeasure:   map[int][]byte{},
+		sentMeasures:   map[string][]sentMeasure{},
 		circuitRep:     map[int]*demandReport{},
 		zoneFallback:   map[int]*fallbackState{},
 		obsRoles:       map[string][]NodeTableRec{},
@@ -834,6 +908,8 @@ func NewEmu(cfg EmuConfig, log *UnhandledLogger) *EmuState {
 		fwPut:          map[string]FwStateReport{},
 		fwGet:          map[string]FwStateReport{},
 		fwReads:        map[string]bool{},
+		extuiReads:     map[string]bool{},
+		extuiAsks:      map[string]extuiAsk{},
 		serialSeen:     map[string]string{},
 		serialLearned:  map[string]string{},
 		schedC:         map[int]float64{},
@@ -978,9 +1054,13 @@ func (e *EmuState) onData(class FrameClass, raw []byte) []Action {
 	frag := IsFragment(f.Plaintext)
 	app := ParseApp(f.Plaintext)
 	_, icmp := UnicastICMPv6Type(f.Plaintext)
-	if app == nil && !icmp {
-		e.log.Log(class.String(), srcLbl, dstLbl, rsnAppParse, f.Hex())
-	} else if app != nil && !icmp {
+	switch {
+	case icmp:
+		// An ICMPv6 body is no TLV list, even when ParseApp's TLV heuristic reads
+		// an address or a checksum in it as tags: nothing here is cached.
+		ns.RxCounter = binary.LittleEndian.Uint32(f.Plaintext[4:8])
+		e.stats.ICMPv6++
+	case app != nil:
 		ns.RxCounter = app.Counter
 		if !frag {
 			// A fragment carries a 6LoWPAN fragment header where the CoAP packet
@@ -988,11 +1068,10 @@ func (e *EmuState) onData(class FrameClass, raw []byte) []Action {
 			// reassembled payload is cached instead.
 			e.cacheBody(ns, srcEUI, app.CoAP, app.TLVs, class, srcLbl, dstLbl, f.Hex())
 		}
-	} else {
-		// An ICMPv6 body is no TLV list, even when ParseApp's TLV heuristic reads
-		// an address or a checksum in it as tags: nothing here is cached.
-		ns.RxCounter = binary.LittleEndian.Uint32(f.Plaintext[4:8])
-		e.stats.ICMPv6++
+	case !frag:
+		// A fragment holds no whole packet, so one that reads as nothing is no
+		// failure: the reassembly below reads the datagram.
+		e.log.Log(class.String(), srcLbl, dstLbl, rsnAppParse, f.Hex())
 	}
 
 	// A frame addressed elsewhere is passively observed, never acknowledged.
@@ -1015,6 +1094,7 @@ func (e *EmuState) onData(class FrameClass, raw []byte) []Action {
 		e.cacheBody(ns, srcEUI, m, nil, class, srcLbl, dstLbl, f.Hex())
 	}
 
+	e.noteErrReport(srcEUI, msg, f)
 	if dup, ok := e.answerDuplicate(srcEUI, msg, srcLbl, false); ok {
 		e.acceptedInboundIPv6 = append(e.acceptedInboundIPv6[:0], srcEUI...)
 		actions = append(actions, dup...)
@@ -1074,12 +1154,18 @@ func (e *EmuState) handleCoAP(f *Frame, m *CoAPMessage, class FrameClass, srcLbl
 	// A zone write teaches us the zone whether we answer it, forward it or only
 	// overhear it: the thermostat pushes z/cpe as a NON aimed at the member, and
 	// both paths below return before the answer handling.
+	stale := e.staleZoneEcho(m, f.SrcEUI()).member
 	e.cacheZoneState(m, f.SrcEUI())
+	if stale {
+		e.restateAfterStaleEcho(m, f.SrcEUI(), class, srcLbl, dstLbl, f.Hex())
+	}
 	// Zone traffic addressed to another device reaches us as an L2 hop only: the
 	// bridge forwards it, it does not answer it. Answering as ourselves would
 	// construct a relay reply for that device. This precedes the ACK handling because a
-	// relayed 2.05 is exactly how a zone GET gets answered.
-	if m.Contexted() && !e.addressedToSelf(m, f) {
+	// relayed 2.05 is exactly how a zone GET gets answered. A stale report of a
+	// member is the exception: the peer must not take the old block, so we answer
+	// the sender ourselves and forward nothing.
+	if m.Contexted() && !e.addressedToSelf(m, f) && !stale {
 		e.confirmRelayByMID(f.SrcEUI(), m) // the device answered a request we forwarded
 		// A member answering a GET we proxied on someone's behalf: its 2.05 goes
 		// to the requester through the relay below, so we must not also answer.
@@ -1097,6 +1183,7 @@ func (e *EmuState) handleCoAP(f *Frame, m *CoAPMessage, class FrameClass, srcLbl
 		return e.answerPing(f, m, class, srcLbl, dstLbl)
 	}
 	if m.Type != "CON" || !isRequestCode(m.Code) {
+		e.noteNotificationReset(f.SrcEUI(), m)
 		e.confirmByMID(f.SrcEUI(), m) // a NON 2.xx response to a queued GET, if any
 		return nil, false             // NON telemetry: MAC ACK only, by design
 	}
@@ -1111,7 +1198,7 @@ func (e *EmuState) handleCoAP(f *Frame, m *CoAPMessage, class FrameClass, srcLbl
 	}
 	// Anything else aimed at another node's address is not ours to answer, and
 	// the zone forwarder above cannot carry it: it only speaks context 0.
-	if !e.addressedToSelf(m, f) {
+	if !e.addressedToSelf(m, f) && !stale {
 		e.log.Log(class.String(), srcLbl, dstLbl, rsnRelayedPath+" uri="+m.URI(), f.Hex())
 		return nil, false
 	}
@@ -1197,8 +1284,10 @@ func (e *EmuState) handleCoAP(f *Frame, m *CoAPMessage, class FrameClass, srcLbl
 		// A zone write addressed to us updates the zone's cached state and is
 		// re-emitted to the zone's other members; a zone read is proxied to a
 		// member when that is enabled, else answered from that cache.
-		e.noteOwnerRequest(m, f.SrcEUI())
-		e.fanOutZone(f, m, class, srcLbl, dstLbl)
+		if !stale {
+			e.noteOwnerRequest(m, f.SrcEUI())
+			e.fanOutZone(f, m, class, srcLbl, dstLbl)
+		}
 		if e.proxyZoneGet(f, m, class, srcLbl, dstLbl) {
 			return nil, false
 		}
@@ -1394,6 +1483,10 @@ func (e *EmuState) queueAuthReply(m *CoAPMessage, dst []byte, class FrameClass, 
 	// empty so a replay of this log never feeds it back as a frame.
 	e.log.Log("Data", srcLbl, "self",
 		rsnAuthAccepted+" "+m.URI()+" payload="+redactedPayload(m.Payload), "")
+	// A device asks for a session when it joins again, as after a restart, and
+	// it holds its z/extui endpoints in RAM. So its next read is due again.
+	delete(e.extuiReads, key)
+	delete(e.extuiAsks, key)
 	sid := sessionID(dst)
 	body, err := BuildAuthTokenBody(sid)
 	if err != nil {
@@ -1508,16 +1601,26 @@ func (e *EmuState) zoneIDMatches(dev []byte, id int, srcLbl string) bool {
 // overwritten, or, during one of its uploads, invalidate the ETag
 // (config_doc_tlv_cb@0x1fac0).
 //
-// A wall thermostat whose interface module id is not known gets the document
-// without 015d (withheldModuleDocument): on the thermostat 015d selects the
-// STM32 image it reflashes, and an error answer keeps its uplinks gated. Any
-// other device we hold no document for gets 5.03 with no body.
+// A wall thermostat whose interface module id is not known gets 2.03 when its
+// GET carries an ETag: every 2.05 wipes the thermostat's config store before it
+// writes the body tags, so a body without 015d would erase the id the
+// thermostat holds, and 2.03 keeps the store and opens the gate of its uplinks.
+// A GET with no ETag, or a later block of a transfer, gets the document without
+// 015d (withheldModuleDocument). Any other device we hold no document for gets
+// 5.03 with no body.
 func (e *EmuState) servedConfigGet(m *CoAPMessage, dst []byte, srcLbl string) ([]byte, string, bool, error) {
 	if m.Code != "0.01" || normalizeResource(m.Path) != "d/config" {
 		return nil, "", false, nil
 	}
 	snap, ok := e.cfgDoc[hexEUI(dst)]
 	if !ok {
+		if et, has := m.Option(4); has && len(et.Val) > 0 && e.withholdsModule(dst) {
+			if offset, _, _, err := requestedBlock2(m); err == nil && offset == 0 {
+				e.noteConfigWithheld(dst, srcLbl, "valid-no-015d")
+				pkt, err := e.validAnswer(m, dst, et.Val)
+				return pkt, "2.03", true, err
+			}
+		}
 		snap, ok = e.withheldModuleDocument(dst)
 		withheld := configUnavailable
 		if ok {
@@ -1690,7 +1793,7 @@ func (e *EmuState) servedZoneConfig(m *CoAPMessage, dst []byte) ([]byte, string,
 // block 0 came from, see block2Document. A later block with no transfer behind
 // it gets an empty 5.03, so the device restarts at block 0.
 func (e *EmuState) buildBlock2Response(m *CoAPMessage, dst, body, etag []byte) ([]byte, string, error) {
-	offset, size, szx, err := requestedBlock2(m)
+	offset, size, szx, err := e.requestedBlock2For(m, dst)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1733,7 +1836,7 @@ func (e *EmuState) buildBlock2Response(m *CoAPMessage, dst, body, etag []byte) (
 // block the device asks for goes out whole in one 2.05 and opens no Block2
 // transfer; a longer one goes through buildBlock2Response.
 func (e *EmuState) contentAnswer(m *CoAPMessage, dst, body, etag []byte) ([]byte, string, error) {
-	offset, size, szx, err := requestedBlock2(m)
+	offset, size, szx, err := e.requestedBlock2For(m, dst)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1785,6 +1888,34 @@ func zoneResourcePath(path string, in *Install, resource string) (int, bool) {
 	}
 	zone, err := strconv.Atoi(segs[3])
 	return zone, err == nil
+}
+
+// requestedBlock2For resolves the Block2 slice for dst. The wireless
+// temperature sensor requests SZX 3 (128 bytes) on every block while counting
+// NUM in the 64-byte blocks served to it (PROTOCOL.md, Wireless temperature
+// sensor), so each block fits in one frame and NUM is taken unscaled at SZX 2.
+func (e *EmuState) requestedBlock2For(m *CoAPMessage, dst []byte) (offset, size int, szx byte, err error) {
+	if !e.isSensor(hexEUI(dst)) {
+		return requestedBlock2(m)
+	}
+	size, szx = 64, 2
+	o, ok := m.Option(23)
+	if !ok {
+		return 0, size, szx, nil
+	}
+	if len(o.Val) > 3 {
+		return 0, 0, 0, errors.New("tado: Block2 option is longer than 3 bytes")
+	}
+	v := decodeCoAPUint(o.Val)
+	reqSZX := byte(v & 7)
+	if reqSZX == 7 {
+		return 0, 0, 0, errors.New("tado: Block2 BERT is invalid over UDP")
+	}
+	if reqSize := 1 << (reqSZX + 4); reqSize < size {
+		size, szx = reqSize, reqSZX
+	}
+	offset = int(v>>4) * size
+	return offset, size, szx, nil
 }
 
 func requestedBlock2(m *CoAPMessage) (offset, size int, szx byte, err error) {
@@ -1977,6 +2108,9 @@ func (e *EmuState) recordGetResult(srcEUI []byte, m *CoAPMessage) (complete, acc
 			e.noteFwState(e.fwGet, hexEUI(srcEUI), pending.body)
 		}
 	}
+	if pending.extuiRead {
+		e.noteExtuiRead(srcEUI, m.Code, pending.body)
+	}
 	delete(e.pendGet, midKey{hexEUI(srcEUI), m.MID})
 	return true, true
 }
@@ -2033,7 +2167,7 @@ func isResponseCode(code string) bool {
 // single block can end in the middle of a TLV. fallback carries the TLV-suffix
 // heuristic of a plaintext that holds no CoAP packet.
 func (e *EmuState) cacheBody(ns *NodeState, srcEUI []byte, m *CoAPMessage, fallback []TLV, class FrameClass, srcLbl, dstLbl, hexFrame string) {
-	if m != nil && e.staleZoneEcho(m) {
+	if m != nil && e.staleZoneEcho(m, srcEUI).stale {
 		return
 	}
 	if m == nil {
@@ -2072,13 +2206,27 @@ func (e *EmuState) cacheBody(ns *NodeState, srcEUI []byte, m *CoAPMessage, fallb
 
 func (e *EmuState) cacheTLVs(ns *NodeState, tlvs []TLV, uri string, class FrameClass, srcLbl, dstLbl, hexFrame string) {
 	res := ResourceOf(uri, tlvs)
+	mon, monChanged := isHVACMon(uri), false
 	for _, t := range tlvs {
+		if t.isPadding() {
+			continue
+		}
+		prev := ns.raw[t.Tag]
 		ns.raw[t.Tag] = append([]byte{}, t.Val...)
+		if mon && !bytes.Equal(prev, t.Val) {
+			monChanged = true
+		}
 		switch t.Tag {
 		case "0162":
 			e.noteBattery(ns, rawInt(t.Val))
+		case "01a3":
+			ns.motorLowVoltage = motorLowVoltage(ns.motorLowVoltage, uint32(be(t.Val)))
 		case "012d":
 			ns.tempAt = e.cfg.Now()
+		case "4080":
+			if len(t.Val) > 0 {
+				ns.circuitDemandAt = e.cfg.Now()
+			}
 		}
 		info, ok := tagFor(t.Tag, res)
 		if !ok {
@@ -2089,6 +2237,9 @@ func (e *EmuState) cacheTLVs(ns *NodeState, tlvs []TLV, uri string, class FrameC
 		ns.Telemetry[info.name] = info.decode(t.Val)
 	}
 	ns.noteHVAC(tlvs, uri, e.cfg.Now())
+	if monChanged {
+		ns.hvacChangedAt = e.cfg.Now()
+	}
 	ns.refreshLastKnown()
 }
 
@@ -2349,6 +2500,11 @@ func (e *EmuState) queueZoneHop(dst []byte, m *CoAPMessage, pkt []byte, desc str
 		relayID: id, relayAck: m.Type == "ACK" || m.Type == "RST",
 		responseRetry: m.Type == "NON" && strings.HasPrefix(m.Code, "2."),
 	}
+	if zone, ok := e.hopZone(dst, m); ok {
+		if held := heatingTagsOf(parseTLVList(m.Payload)); len(held) > 0 {
+			hop.held, hop.heldZone = held, zone
+		}
+	}
 	at := len(kept)
 	if hop.relayAck {
 		at = 0
@@ -2357,6 +2513,19 @@ func (e *EmuState) queueZoneHop(dst []byte, m *CoAPMessage, pkt []byte, desc str
 		}
 	}
 	e.queue[key] = e.trimZoneHops(key, slices.Insert(kept, at, hop))
+}
+
+// hopZone names the zone whose z/s block a relayed datagram carries: the query
+// of a PUT z/s, and for an answer, which carries neither path nor query, the
+// zone of the last request the target sent.
+func (e *EmuState) hopZone(dst []byte, m *CoAPMessage) (int, bool) {
+	if zone, ok := zoneQuery(m.Query); ok && m.Code == "0.03" && normalizeResource(m.Path) == "z/s" {
+		return zone, true
+	}
+	if ns, ok := e.nodes[hexEUI(dst)]; ok && isResponseCode(m.Code) && m.Path == "" && ns.LastID > 0 {
+		return ns.LastID, true
+	}
+	return 0, false
 }
 
 // zoneHopRoute names what a queued zone datagram carries, so a newer one on
@@ -2369,9 +2538,14 @@ func zoneHopRoute(origin string, m *CoAPMessage) string {
 		return origin + "|" + m.Code + "|" + m.URI()
 	}
 	if _, observe := m.Option(6); observe && m.Type == "NON" && isResponseCode(m.Code) && len(m.Token) > 0 {
-		return origin + "|notify|" + hex.EncodeToString(m.Token)
+		return notifyRoute(origin, m.Token)
 	}
 	return ""
+}
+
+// notifyRoute is the route of the notifications that origin sends under token.
+func notifyRoute(origin string, token []byte) string {
+	return origin + "|notify|" + hex.EncodeToString(token)
 }
 
 // trimZoneHops drops the oldest waiting zone datagram that is not an ACK while
@@ -2498,9 +2672,11 @@ func (e *EmuState) cacheZoneState(m *CoAPMessage, src []byte) {
 		return
 	}
 	if res == "z/s" {
-		stale := e.staleZoneEcho(m)
+		verdict := e.staleZoneEcho(m, src)
+		stale := verdict.stale
 		behind := !stale && e.behindDeviceOverlay(zone, updates)
-		e.noteZoneStateReport(zone, src, m.Payload, stale, behind)
+		e.noteZoneStateReport(zone, src, m.Payload, verdict, behind)
+		e.holdBlock(src, zone, heatingTagsOf(updates))
 		switch {
 		case stale:
 			return
@@ -2977,7 +3153,7 @@ func (e *EmuState) enqueue(target, kind, desc string, coap, key []byte, mid uint
 	frameLen := headerLen + len(WrapAppPayload(coap, 0, nil)) + micLen
 	fragmented := false
 	if frameLen > 127 {
-		if kind != "config" && kind != "extui" && kind != fwKind {
+		if kind != "config" && kind != "extui" && kind != extuiAutoKind && kind != fwKind {
 			return fmt.Errorf("tado: %s downlink is %d bytes, exceeds PHY limit 127", kind, frameLen)
 		}
 		if _, err := Fragment6LoWPANDatagram(coap, 0); err != nil {
@@ -3062,7 +3238,7 @@ func (e *EmuState) EnqueueSetpoint(target string, sp SetpointParams) error {
 	q[len(q)-1].responseToken = append([]byte(nil), token...)
 	q[len(q)-1].responseCode = "2.04"
 	e.supersedeZoneWrites(wire, sp.ID)
-	e.armOverlayTimer(wire, sp.ID, sp.Duration, false, false, sp.EndRule)
+	e.armOverlayTimer(q[len(q)-1], wire, sp.ID, sp.Duration, false, false, sp.EndRule)
 	return nil
 }
 
@@ -3078,19 +3254,19 @@ func overlayTimerNode(key string) string {
 }
 
 // armOverlayTimer starts or replaces the coordinator-side deadline of the
-// overlay zone id runs on target. A zero duration ends the deadline when the
-// node takes the write just queued, as a return to schedule does: until then
-// the node still runs the overlay, and a write the retry limit or a 4.xx drops
-// leaves the deadline due, so the next tick queues the return again. With the
-// rule OverlayEndUntilAutoChange a zero duration arms a timer with no deadline
-// instead: only the switch between home and away ends it.
-func (e *EmuState) armOverlayTimer(wire []byte, id int, d time.Duration, dhw, boost bool, rule string) {
+// overlay zone id runs on target. w is the write just queued, nil when no write
+// goes with the deadline. A zero duration ends the deadline when the node takes
+// w, as a return to schedule does: until then the node still runs the overlay,
+// and a write the retry limit or a 4.xx drops leaves the deadline due, so the
+// next tick queues the return again. With the rule OverlayEndUntilAutoChange a
+// zero duration arms a timer with no deadline instead: only the switch between
+// home and away ends it. A 4.00 or 4.02 answer to w closes the deadline w armed
+// or ends (closeRefusedTimer).
+func (e *EmuState) armOverlayTimer(w *queuedDownlink, wire []byte, id int, d time.Duration, dhw, boost bool, rule string) {
 	key := overlayTimerKey(hexEUI(wire), id)
 	if d <= 0 && rule != OverlayEndUntilAutoChange {
-		timer, ok := e.boostTimers[key]
-		q := e.queue[hexEUI(wire)]
-		if ok && len(q) > 0 {
-			q[len(q)-1].endsTimer, q[len(q)-1].endsTimerGen = key, timer.gen
+		if timer, ok := e.boostTimers[key]; ok && w != nil {
+			w.endsTimer, w.endsTimerGen = key, timer.gen
 		}
 		return
 	}
@@ -3098,7 +3274,11 @@ func (e *EmuState) armOverlayTimer(wire []byte, id int, d time.Duration, dhw, bo
 	if d > 0 {
 		timer.expiresAt = e.cfg.Now().UTC().Add(d)
 	}
-	e.boostTimers[key] = e.stampTimer(timer)
+	timer = e.stampTimer(timer)
+	e.boostTimers[key] = timer
+	if w != nil {
+		w.armsTimer, w.armsTimerGen = key, timer.gen
+	}
 }
 
 func (e *EmuState) stampTimer(t boostTimer) boostTimer {
@@ -3114,6 +3294,79 @@ func (e *EmuState) endDeliveredTimer(d *queuedDownlink) {
 		delete(e.boostTimers, d.endsTimer)
 		e.deliveredChanged = true
 	}
+}
+
+// TimerRefusal is one overlay timer closed because the node answered 4.00 or
+// 4.02 to the write that armed or ended it.
+type TimerRefusal struct {
+	Device string // label of the node
+	Zone   int
+	Code   string
+	Kind   string // queue kind of the refused write
+	Desc   string // note of the refused write
+	Reread string // what became of the d/config re-read trigger
+}
+
+func (r TimerRefusal) String() string {
+	cause := "bad request"
+	if r.Code == "4.02" {
+		cause = "zone id unknown to the device (stale zone table)"
+	}
+	return fmt.Sprintf("zone %d: %s answered %s to the %s write (%s): %s; overlay timer closed, %s",
+		r.Zone, r.Device, r.Code, r.Kind, r.Desc, cause, r.Reread)
+}
+
+// TakeTimerRefusals returns the refusals noted since the last call.
+func (e *EmuState) TakeTimerRefusals() []TimerRefusal {
+	out := e.timerRefusals
+	e.timerRefusals = nil
+	return out
+}
+
+// timerRereadEvery is the least time between two re-read triggers that refused
+// timer writes queue for one node.
+const timerRereadEvery = time.Hour
+
+// closeRefusedTimer closes the deadline that the refused write d armed, or that
+// it ends, when the node answers it with code, 4.00 or 4.02. PUT z/s answers
+// 4.02 for a bad query or a zone id missing from the zone table of the node. A
+// resend gets the same answer, so a return left due would queue again at each
+// tick, and the deadline of a start the node never took would run on with no
+// overlay behind it. The zone cache takes a block only when the node takes the
+// write, so the zone stays as the node holds it. The d/config re-read trigger
+// refreshes the zone table, at most once per timerRereadEvery for a node, also
+// when another path queued the trigger.
+func (e *EmuState) closeRefusedTimer(srcEUI []byte, d *queuedDownlink, code string) {
+	key, gen := d.endsTimer, d.endsTimerGen
+	if d.armsTimer != "" {
+		key, gen = d.armsTimer, d.armsTimerGen
+	}
+	timer, ok := e.boostTimers[key]
+	if !ok || key == "" || timer.gen != gen {
+		return
+	}
+	delete(e.boostTimers, key)
+	e.deliveredChanged = true
+	node, now := hexEUI(srcEUI), e.cfg.Now()
+	reread := "config re-read queued"
+	switch last, asked := e.timerRereadAt[node]; {
+	case e.cfg.NoAutoQueue:
+		reread = "config re-read not queued, automatic writes are off"
+	case asked && now.Sub(last) < timerRereadEvery:
+		reread = "config re-read not queued, one went out within the hour"
+	case e.ConfigRereadQueued(node):
+		reread = "config re-read already queued"
+		e.timerRereadAt[node] = now
+	default:
+		if err := e.queueConfigReread(node); err != nil {
+			reread = "config re-read not queued: " + err.Error()
+		} else {
+			e.timerRereadAt[node] = now
+		}
+	}
+	e.timerRefusals = append(e.timerRefusals, TimerRefusal{
+		Device: e.name(srcEUI), Zone: timer.id, Code: code, Kind: d.kind, Desc: d.desc, Reread: reread,
+	})
 }
 
 // zoneWriteQueued reports whether a write that sets the block of zone waits
@@ -3340,7 +3593,7 @@ func (e *EmuState) EnqueueDHWOverlay(target string, id int, temperatureC float64
 	q[len(q)-1].responseToken = append([]byte(nil), token...)
 	q[len(q)-1].responseCode = "2.04"
 	e.supersedeZoneWrites(wire, id)
-	e.armOverlayTimer(wire, id, d, true, false, rule)
+	e.armOverlayTimer(q[len(q)-1], wire, id, d, true, false, rule)
 	return nil
 }
 
@@ -3383,7 +3636,7 @@ func (e *EmuState) EnqueueDHWSchedule(target string, id int) error {
 	q[len(q)-1].responseToken = append([]byte(nil), token...)
 	q[len(q)-1].responseCode = "2.04"
 	e.supersedeZoneWrites(wire, id)
-	e.armOverlayTimer(wire, id, 0, true, false, "")
+	e.armOverlayTimer(q[len(q)-1], wire, id, 0, true, false, "")
 	return nil
 }
 
@@ -3495,8 +3748,8 @@ func (e *EmuState) EnqueueChildLock(target string, id int, on bool) error {
 	if err != nil {
 		return err
 	}
-	if e.isThermostat(hexEUI(wire)) {
-		return errors.New("tado: the wall thermostat has no d/lock resource, it has no child lock")
+	if e.isThermostat(hexEUI(wire)) || e.isSensor(hexEUI(wire)) {
+		return errors.New("tado: only a valve has a d/lock resource (child lock)")
 	}
 	mid, token, err := downlinkIDs()
 	if err != nil {
@@ -3577,7 +3830,7 @@ func (e *EmuState) enqueueBoostBlock(target string, id int, on, newOverlay bool,
 	if on {
 		d, rule = BoostDuration, OverlayEndTimer
 	}
-	e.armOverlayTimer(wire, id, d, false, on, rule)
+	e.armOverlayTimer(q[len(q)-1], wire, id, d, false, on, rule)
 	return nil
 }
 
@@ -3617,8 +3870,8 @@ func (b *heatingBlock) window() byte {
 // timer: the boost restore and the deadline of any other overlay take the same
 // path. The captured room expiry carries no 6440, unlike the return to schedule
 // a user asks for. Each expiry ends the overlay of its own zone. The timer
-// stays until the node takes the return, and a zone with a write still queued
-// gets no second one. A timer with no deadline never elapses. It returns the
+// stays until the node takes the return or answers it 4.00 or 4.02, and a zone
+// with a write still queued gets no second one. A timer with no deadline never elapses. It returns the
 // targets whose queue changed.
 func (e *EmuState) ExpireBoosts(now time.Time) ([]string, error) {
 	due := make([]string, 0)
@@ -3757,7 +4010,7 @@ func (e *EmuState) EnqueueMode(target string, id int, overlay byte) error {
 	e.supersedeZoneWrites(wire, id)
 	// A mode carries no duration: the zone leaves the overlay the deadline
 	// belongs to, whether it returns to schedule or keeps a manual overlay.
-	e.armOverlayTimer(wire, id, 0, false, false, "")
+	e.armOverlayTimer(q[len(q)-1], wire, id, 0, false, false, "")
 	return nil
 }
 
@@ -4206,7 +4459,7 @@ func configEtag(body []byte) []byte {
 // list: the bridge writes the whole document, never the changed tags alone.
 // etagInput joins the document in the ETag hash. thermostat selects the wall
 // thermostat's document shape (configDocument).
-func mergeConfigDocument(previous cfgSnapshot, w ConfigWrite, etagInput []byte, thermostat bool) ([]TLV, cfgSnapshot, error) {
+func mergeConfigDocument(previous cfgSnapshot, w ConfigWrite, etagInput []byte, kind DeviceKind) ([]TLV, cfgSnapshot, error) {
 	if err := w.Validate(); err != nil {
 		return nil, cfgSnapshot{}, err
 	}
@@ -4216,7 +4469,7 @@ func mergeConfigDocument(previous cfgSnapshot, w ConfigWrite, etagInput []byte, 
 	}
 
 	base := withoutConfigETag(parseTLVList(previous.body))
-	merged := configDocument(mergeConfigTLVs(base, updates), thermostat)
+	merged := configDocument(mergeConfigTLVs(base, updates), kind)
 	etag := append([]byte(nil), w.Etag...)
 	switch {
 	case len(etag) > 0:
@@ -4305,11 +4558,11 @@ func (e *EmuState) mergeDeviceConfigOn(base cfgSnapshot, key string, w ConfigWri
 		w.OfflineScheduleEnabled = e.offlineSchedule(key, w.OfflineScheduleEnabled)
 	}
 	var etagInput []byte
-	thermostat := e.isThermostat(key)
-	if thermostat {
+	kind := e.deviceKind(key)
+	if kind == KindThermostat {
 		etagInput = append(e.flowETagInput(), e.measureETagInput(key)...)
 	}
-	return mergeConfigDocument(base, w, etagInput, thermostat)
+	return mergeConfigDocument(base, w, etagInput, kind)
 }
 
 // measureETagInput is the measuring endpoint (tag 6040) of each heating zone
@@ -4350,12 +4603,23 @@ func (e *EmuState) measureETagInput(key string) []byte {
 	return out
 }
 
-func (e *EmuState) isThermostat(key string) bool {
+func (e *EmuState) deviceKind(key string) DeviceKind {
 	if e.inst == nil {
-		return false
+		return ""
 	}
 	dev, err := e.inst.Resolve(key)
-	return err == nil && dev.Kind == KindThermostat
+	if err != nil {
+		return ""
+	}
+	return dev.Kind
+}
+
+func (e *EmuState) isThermostat(key string) bool {
+	return e.deviceKind(key) == KindThermostat
+}
+
+func (e *EmuState) isSensor(key string) bool {
+	return e.deviceKind(key) == KindSensor
 }
 
 func (e *EmuState) initConfigDocuments() {
@@ -4384,6 +4648,8 @@ func (e *EmuState) initConfigDocuments() {
 // and from the fixed id 9 on 0x04, then reads 2040|circuit for OpenTherm
 // MaxTSet. The heat source of its own zone therefore carries 0x0b, as captured
 // (015e = 0b01), not 0x0d: with 0x0d it never writes the served flow setpoint.
+// The elected device of a heating zone (Install.ElectedDevice) carries bit 3, so
+// every device-owned heating zone has one holder.
 func initialNodeTable(in *Install, dev *Device) []NodeTableRec {
 	var out []NodeTableRec
 	for i := range in.Zones {
@@ -4399,7 +4665,7 @@ func initialNodeTable(in *Install, dev *Device) []NodeTableRec {
 			}
 			if zone.Kind == ZoneHotWater {
 				role |= roleElected
-			} else if reporter, err := in.DemandReporter(zone.Number); err == nil && reporter == dev {
+			} else if elected, err := in.ElectedDevice(zone.Number); err == nil && elected == dev {
 				role |= roleElected
 			}
 		} else if isHeatSource {
@@ -4429,8 +4695,15 @@ func initialNodeTable(in *Install, dev *Device) []NodeTableRec {
 // A write to the wall thermostat goes into the document it is served, and only
 // a re-read trigger goes on the queue (serveConfig).
 func (e *EmuState) EnqueueConfig(target string, id int, w ConfigWrite) error {
-	_, err := e.enqueueConfig(target, id, w, OriginUser)
+	_, err := e.EnqueueConfigQueued(target, id, w)
 	return err
+}
+
+// EnqueueConfigQueued is EnqueueConfig and reports whether it queued a write. A write
+// that leaves the document of a valve as it is queues nothing: each write makes a
+// valve home its motor.
+func (e *EmuState) EnqueueConfigQueued(target string, id int, w ConfigWrite) (bool, error) {
+	return e.enqueueConfig(target, id, w, OriginUser)
 }
 
 // enqueueConfig is EnqueueConfig and reports whether it queued a write. The
@@ -4501,13 +4774,14 @@ func (e *EmuState) enqueueConfig(target string, id int, w ConfigWrite, origin Or
 // coalesceConfigWrites drops the d/config writes queued to key ahead of the
 // newest one and not on the air yet. Each carries the whole document and homes
 // the valve's motor, and the newest merges on the document the earlier ones
-// wrote, so it alone brings the device to the same state.
+// wrote, so it alone brings the device to the same state. A waiting re-read
+// trigger goes too: the write carries the document the trigger would fetch.
 func (e *EmuState) coalesceConfigWrites(key string) {
 	q := e.queue[key]
 	newest := q[len(q)-1]
 	kept := make([]*queuedDownlink, 0, len(q))
 	for _, d := range q[:len(q)-1] {
-		if d.kind == "config" && !d.inFlight {
+		if (d.kind == "config" || d.kind == configRereadKind) && !d.inFlight {
 			e.recordDownlinkOutcome(key, d, "superseded", "newer-config-document")
 			continue
 		}
@@ -4558,16 +4832,14 @@ func (e *EmuState) ClearOfflineSchedule(target string, id int) (bool, error) {
 }
 
 // refusesConfigWrite reports whether the device drops the document a d/config
-// write carries. The wall thermostat does: its PUT handler (0x1e230) ignores
-// the payload and only makes it GET d/config again. The coordinator serves its
-// configuration on the read path only (serveConfig). A device the installation
-// does not declare has no known kind, and no capture refuses a write to one.
+// write carries. The wall thermostat and wireless sensor do: their PUT handler
+// ignores the payload and only makes them GET d/config again. The coordinator
+// serves their configuration on the read path only (serveConfig). A device the
+// installation does not declare has no known kind, and no capture refuses a
+// write to one.
 func (e *EmuState) refusesConfigWrite(wire []byte) bool {
-	if e.inst == nil {
-		return false
-	}
-	dev, err := e.inst.Resolve(hexEUI(wire))
-	return err == nil && dev.Kind == KindThermostat
+	k := e.deviceKind(hexEUI(wire))
+	return k == KindThermostat || k == KindSensor
 }
 
 // ServesConfigOnRead reports whether target takes its d/config only on its own
@@ -4585,14 +4857,16 @@ func (e *EmuState) ServesConfigOnRead(target string) bool {
 // cfg_set_and_report. The other tags stay with the installation.
 var servedConfigTags = map[string]bool{"0140": true}
 
-var errThermostatConfig = errors.New("tado: the wall thermostat ignores a d/config write payload; " +
+var errThermostatConfig = errors.New("tado: this device ignores a d/config write payload; " +
 	"its served d/config document takes only calibOffset (tag 0140)")
 
-// serveConfig merges a write to the wall thermostat into the document it is
-// served, under a new ETag. The device takes the document on its next d/config
-// GET, answered 2.05, which the re-read trigger brings at once
-// (setConfigDocument). A write that moves a tag outside servedConfigTags is
-// refused whole.
+// serveConfig merges a write to a read-served device (wall thermostat or
+// wireless sensor) into the document it is served, under a new ETag. The device
+// takes the document on its next d/config GET, answered 2.05, which the re-read
+// trigger brings at once (setConfigDocument). A write that moves a tag outside
+// servedConfigTags is refused whole; a write that sets only tags stripped for
+// that device kind (such as 0149 on a thermostat or sensor) leaves the served
+// document unchanged and reports success.
 func (e *EmuState) serveConfig(wire []byte, w ConfigWrite) error {
 	key := hexEUI(wire)
 	base, ok := e.cfgDoc[key]
@@ -4622,9 +4896,22 @@ func (e *EmuState) serveConfig(wire []byte, w ConfigWrite) error {
 // 015d (withheldModuleDocument), whose ETag differs. One trigger waiting in the
 // queue covers every later change: the GET after it reads the newest document.
 func (e *EmuState) setConfigDocument(key string, snap cfgSnapshot) {
+	if !e.isThermostat(key) && !e.isSensor(key) {
+		e.cfgDoc[key] = snap
+		return
+	}
+	e.setConfigDocumentReread(key, snap)
+}
+
+// setConfigDocumentReread stores the document of key and queues the re-read
+// trigger when its ETag moved. Every device kind runs the trigger, a PUT d/config
+// with no payload, so a valve that cannot take the document write yet uses it.
+func (e *EmuState) setConfigDocumentReread(key string, snap cfgSnapshot) {
 	previous, held := e.cfgDoc[key]
 	e.cfgDoc[key] = snap
-	if held && bytes.Equal(previous.etag, snap.etag) || !e.isThermostat(key) || e.ConfigRereadQueued(key) {
+	// A valve that held no document is the first bind of the installation: it
+	// reads the document on its own, and only a moved ETag is a change to push.
+	if held && bytes.Equal(previous.etag, snap.etag) || e.ConfigRereadQueued(key) || !held && !e.isThermostat(key) && !e.isSensor(key) {
 		return
 	}
 	if err := e.queueConfigReread(key); err != nil {
@@ -4656,7 +4943,8 @@ func (e *EmuState) queueConfigReread(key string) error {
 	return nil
 }
 
-// configRereadKind names the wall thermostat's re-read trigger in the queue.
+// configRereadKind names the re-read trigger of a read-served device (wall
+// thermostat or wireless sensor) in the queue.
 const configRereadKind = "reread"
 
 // ConfigRereadQueued reports whether a re-read trigger waits in the queue of
@@ -4928,6 +5216,7 @@ func (e *EmuState) promoteHeatingBlock(wire []byte, block *heatingBlock) {
 		return
 	}
 	defer e.noteZoneWrite(block.zone, e.zoneHeating(block.zone))
+	defer func() { e.holdBlock(wire, block.zone, e.zoneHeating(block.zone)) }()
 	if block.body != nil {
 		written := parseTLVList(block.body)
 		for _, tlv := range written {
@@ -5085,15 +5374,21 @@ func (e *EmuState) QueueHistory(target string) []DownlinkOutcome {
 }
 
 func (e *EmuState) recordDownlinkOutcome(key string, d *queuedDownlink, result, reason string) {
+	if d.kind == zoneMeasureKind {
+		e.noteMeasureOutcome(key, d.mid, d.zone, result, reason)
+	}
 	if d.kind == fwKind && result != "delivered" {
 		e.fwReply[key] = FwReply{MID: d.mid, Block1: -1, Result: result, Reason: reason}
 	}
-	history := e.history[key]
-	outcome := DownlinkOutcome{
+	e.pushOutcome(key, DownlinkOutcome{
 		Kind: d.kind, Desc: d.desc, Tries: d.tries, Seq: d.seq, MID: d.mid,
 		Result: result, Reason: reason, Completed: e.cfg.Now().UTC(),
-	}
-	history = append([]DownlinkOutcome{outcome}, history...)
+	})
+}
+
+// pushOutcome puts outcome first in the history of the node.
+func (e *EmuState) pushOutcome(key string, outcome DownlinkOutcome) {
+	history := append([]DownlinkOutcome{outcome}, e.history[key]...)
 	if len(history) > maxDownlinkHistory {
 		history = history[:maxDownlinkHistory]
 	}
@@ -5355,6 +5650,9 @@ func (e *EmuState) confirmBySeq(dstEUI []byte, seq byte) {
 		return
 	}
 	e.promoteHeatingBlock(dstEUI, q[0].heating)
+	if q[0].held != nil {
+		e.holdBlock(dstEUI, q[0].heldZone, q[0].held)
+	}
 	e.queue[key] = q[1:]
 	e.noteDelivered(key, q[0])
 	e.stats.DownlinksDelivered++
@@ -5402,6 +5700,7 @@ func (e *EmuState) confirmByMID(srcEUI []byte, m *CoAPMessage) {
 	key := hexEUI(srcEUI)
 	q := e.queue[key]
 	if len(q) == 0 || !q[0].inFlight || q[0].mid != m.MID || q[0].kind == "zone" || q[0].kind == "auth" || q[0].kind == icmpKind {
+		e.lateMeasureAnswer(key, m)
 		return
 	}
 	if q[0].kind == fwKind {
@@ -5439,9 +5738,17 @@ func (e *EmuState) confirmByMID(srcEUI []byte, m *CoAPMessage) {
 				e.queue[key] = q[1:]
 				e.stats.DownlinksDropped++
 				e.recordDownlinkOutcome(key, d, "dropped", "coap-"+m.Code)
+				if m.Code == "4.00" || m.Code == "4.02" {
+					e.closeRefusedTimer(srcEUI, d, m.Code)
+				}
+			case d.kind == zoneMeasureKind && m.Code == "5.03":
+				e.endBusyMeasure(key, d)
 			case strings.HasPrefix(m.Code, "5."):
+				old := d.mid
 				if err := e.remintDownlink(d, srcEUI); err != nil {
 					e.log.Log("Data", "self", e.name(srcEUI), rsnBuildFail+" "+err.Error(), "")
+				} else if d.kind == zoneMeasureKind {
+					e.noteMeasureReminted(key, old, d.mid, d.zone)
 				}
 				// A busy device answers a resend in the same rendezvous 5.xx
 				// again, so the retry waits: each attempt costs one of the
@@ -5470,7 +5777,8 @@ func (e *EmuState) confirmByMID(srcEUI []byte, m *CoAPMessage) {
 	if q[0].dhw != nil && strings.HasPrefix(m.Code, "2.") {
 		e.promoteDHWBlock(q[0].dhw)
 	}
-	e.queue[key] = q[1:]
+	// The answer to a GET can queue a write for the device, so q is stale here.
+	e.queue[key] = e.queue[key][1:]
 	if strings.HasPrefix(m.Code, "2.") {
 		e.noteDelivered(key, q[0])
 	}
@@ -5514,6 +5822,9 @@ func (e *EmuState) confirmRelayByMID(srcEUI []byte, m *CoAPMessage) {
 	e.queue[key] = q[1:]
 	e.stats.DownlinksDelivered++
 	e.recordDownlinkOutcome(key, q[0], "delivered", "coap-"+strings.ToLower(m.Type))
+	if q[0].held != nil && m.Type == "ACK" && m.Code == "2.04" {
+		e.holdBlock(srcEUI, q[0].heldZone, q[0].held)
+	}
 }
 
 // remintDownlink gives the write d a new MID and token for its retry after a

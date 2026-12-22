@@ -15,7 +15,8 @@ import (
 // Tag 02b3 is not in it: every merge resolves that tag (mergeDeviceConfig).
 // ok=false names a wall thermostat whose interface module id is not known:
 // it holds no document, since the only safe 015d is the one it reported. Its
-// d/config GET is served withheldModuleDocument.
+// d/config GET is served withheldModuleDocument. It also names a thermostat
+// whose cleared id leaves it in no zone: it keeps the document it holds.
 func (e *EmuState) installConfigWrite(dev *Device) (ConfigWrite, bool) {
 	w := e.installConfigBase(dev)
 	switch dev.Kind {
@@ -23,11 +24,22 @@ func (e *EmuState) installConfigWrite(dev *Device) (ConfigWrite, bool) {
 		module := valveInterfaceModule
 		w.InterfaceModuleID = &module
 	case KindThermostat:
+		if e.moduleCleared[hexEUI(dev.WireEUI())] {
+			// A thermostat that left every zone keeps the store it has: a new
+			// document would make its firmware write the relay id back.
+			if !inZone(e.inst, dev) {
+				return ConfigWrite{}, false
+			}
+			break
+		}
 		module, ok := e.thermostatModule(dev)
 		if !ok {
 			return ConfigWrite{}, false
 		}
 		w.InterfaceModuleID = &module
+	case KindSensor:
+		// The wireless sensor takes d/config without tag 015d; the interface
+		// module id for a sensor is unknown and a wrong value is harmful.
 	}
 	return w, true
 }
@@ -41,27 +53,39 @@ func (e *EmuState) installConfigBase(dev *Device) ConfigWrite {
 	}
 	// A valve that already holds a document takes a new offset from
 	// PushUTCOffset, one valve at a time: each write homes its motor.
-	if _, held := e.cfgDoc[hexEUI(dev.WireEUI())]; !held || dev.Kind == KindThermostat {
+	if _, held := e.cfgDoc[hexEUI(dev.WireEUI())]; !held || dev.Kind == KindThermostat || dev.Kind == KindSensor {
 		w.UTCOffsetMin = e.UTCOffset()
 	}
 	return w
 }
 
-// withheldModuleDocument is the d/config document served to a declared wall
-// thermostat whose interface module id is not known: the installation's
-// document without tag 015d. Every uplink after d/config waits for a 2.05 or
-// 2.03 of it (thermostat 0x1e6dc, response handler 0x1e4b4), and hvac/codes,
-// which carries 015d, is one of them: an error answer would leave the id
-// unknown for good. The tag handler (0x1e2e8) writes only the tags a body
-// carries, so the thermostat keeps its own 015d. The document is not held:
-// once the id is known, the held one replaces it and its ETag differs.
-func (e *EmuState) withheldModuleDocument(dst []byte) (cfgSnapshot, bool) {
+// withholdsModule reports whether dst is a declared wall thermostat. When it
+// has no document, its interface module id is not known.
+func (e *EmuState) withholdsModule(dst []byte) bool {
 	if e.inst == nil {
+		return false
+	}
+	dev, err := e.inst.Resolve(hexEUI(dst))
+	return err == nil && dev.Kind == KindThermostat
+}
+
+// withheldModuleDocument is the d/config document served to a declared wall
+// thermostat whose interface module id is not known and whose GET carries no
+// ETag: the installation's document without tag 015d. Every uplink after
+// d/config waits for a 2.05 or 2.03 of it (thermostat 0x1e6dc, response handler
+// 0x1e4b4), and hvac/codes, which carries 015d, is one of them: an error answer
+// would leave the id unknown for good. A thermostat with no ETag has no store
+// worth keeping. A GET with an ETag gets 2.03 instead (servedConfigGet): the
+// 2.05 wipes the config store and writes only the tags of its body. The
+// document is not held: once the id is known, the held one replaces it and its
+// ETag differs.
+func (e *EmuState) withheldModuleDocument(dst []byte) (cfgSnapshot, bool) {
+	if !e.withholdsModule(dst) {
 		return cfgSnapshot{}, false
 	}
 	key := hexEUI(dst)
 	dev, err := e.inst.Resolve(key)
-	if err != nil || dev.Kind != KindThermostat {
+	if err != nil {
 		return cfgSnapshot{}, false
 	}
 	_, snap, err := e.mergeDeviceConfigOn(cfgSnapshot{}, key, e.installConfigBase(dev))
@@ -239,6 +263,25 @@ func (e *EmuState) pokeConfigReader(dev *Device, written map[string]bool) {
 	}
 }
 
+// ResendConfig has target read its d/config and zone documents again with no change,
+// as pokeConfigReader does after a change of the zone owner: a valve gets its own
+// document written again, and a read-served device gets the re-read trigger. It
+// reports whether it queued a downlink. A trigger that waits already covers the read.
+func (e *EmuState) ResendConfig(target string, id int) (bool, error) {
+	wire, _, err := e.resolve(target)
+	if err != nil {
+		return false, err
+	}
+	key := hexEUI(wire)
+	if e.refusesConfigWrite(wire) {
+		if e.ConfigRereadQueued(key) {
+			return false, nil
+		}
+		return true, e.queueConfigReread(key)
+	}
+	return e.EnqueueConfigQueued(key, id, ConfigWrite{Resend: true})
+}
+
 // rebuildZones re-derives the zone routing table from the new installation. A
 // zone that survives keeps the members we learned from the traffic we routed,
 // which are the ones no declaration ever put there; a zone that left the
@@ -314,9 +357,16 @@ func (e *EmuState) dropDevice(key string) {
 	delete(e.fwPut, key)
 	delete(e.fwGet, key)
 	delete(e.fwReads, key)
+	delete(e.extuiReads, key)
+	delete(e.extuiAsks, key)
 	delete(e.serialSeen, key)
 	delete(e.serialLearned, key)
 	prefix := key + "|"
+	for k := range e.heldBlocks {
+		if strings.HasPrefix(k, prefix) {
+			delete(e.heldBlocks, k)
+		}
+	}
 	for k := range e.boostTimers {
 		if strings.HasPrefix(k, prefix) {
 			delete(e.boostTimers, k)
@@ -435,13 +485,13 @@ func (e *EmuState) refreshConfigDocuments() map[string]bool {
 			continue
 		}
 		// No logical id yet, or a device that refuses the write: keep the served
-		// document current and leave the push to the first uplink that names one.
+		// document current and have the device read it again at once.
 		_, snap, err := e.mergeDeviceConfig(key, w)
 		if err != nil {
 			e.log.Log("Config", dev.Ref(), "", rsnBuildFail+" d/config "+err.Error(), "")
 			continue
 		}
-		e.setConfigDocument(key, snap)
+		e.setConfigDocumentReread(key, snap)
 	}
 	return written
 }

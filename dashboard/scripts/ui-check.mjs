@@ -26,7 +26,8 @@
 // - The room screen shows the room temperature that Home Assistant pushes: the source, the reading, its age and the
 //   owner. A push that a device-owned room refuses shows as a warning there and next to the select of the room temperature source.
 // - The burner badge of the boiler page follows the burner flag, also while no room asks for heat.
-//   A boiler fault, with or without a code, shows on the boiler page and as a banner.
+//   A boiler fault, with or without a code, shows on the boiler page and as a banner. The age of the
+//   last boiler report grows on an open page while no new report arrives.
 // - The boiler setup saves the energy data and the flow options, with a comma as the decimal separator,
 //   and refuses the default curve without a highest flow temperature. With a fuel flow set, the boiler
 //   page saves a meter reading, refuses a lower one before it is sent and undoes the last after a confirm.
@@ -107,6 +108,8 @@ try {
 	let boilerPatch = null;
 	// The samples put into the answer of GET /api/history/zones/{n}, built from the bounds of the day. Null changes nothing.
 	let zoneDayPatch = null;
+	// Fields put into the answer of GET /api/history/energy. Null changes nothing.
+	let energyPatch = null;
 	// The answers of GET /api/nodes/{id}/dbg/stats by function, as if the valve had answered. Null changes nothing.
 	let dbgStats = null;
 	// The answer of GET /api/history/advice for a window of days, as if the daemon had a model. Null changes nothing.
@@ -136,7 +139,8 @@ try {
 			{ urlPattern: '*/api/pair/window', requestStage: 'Response' },
 			{ urlPattern: '*/api/nodes', requestStage: 'Response' },
 			{ urlPattern: '*/api/boiler', requestStage: 'Response' },
-			{ urlPattern: '*/api/history/zones/*', requestStage: 'Response' }
+			{ urlPattern: '*/api/history/zones/*', requestStage: 'Response' },
+			{ urlPattern: '*/api/history/energy*', requestStage: 'Response' }
 		]
 	});
 	tab.on('Fetch.requestPaused', async (p) => {
@@ -215,6 +219,11 @@ try {
 				if (zoneDayPatch === null) return void (await tab.call('Fetch.continueResponse', { requestId: p.requestId }));
 				const json = await bodyOf(p);
 				await fulfill(p, { ...json, samples: zoneDayPatch(Date.parse(json.from)), episodes: [] });
+				return;
+			}
+			if (path.endsWith('/api/history/energy')) {
+				if (energyPatch === null) return void (await tab.call('Fetch.continueResponse', { requestId: p.requestId }));
+				await fulfill(p, { ...(await bodyOf(p)), ...energyPatch });
 				return;
 			}
 			if (path.endsWith('/api/nodes')) {
@@ -1052,23 +1061,31 @@ try {
 		await tab.evaluate(`/maker/.test(document.querySelector('[data-testid=fault-meaning]')?.textContent ?? '')`),
 		'the boiler page shows the fault codes as numbers and says that it does not know their meaning'
 	);
-	await open('#/', `[...document.querySelectorAll('main .notice')].some((n) => /fault codes: 133, 28/.test(n.textContent))`);
-	check(true, 'a boiler fault shows as a banner on the home page');
+	await open('#/', `/Boiler fault: 133, 28/.test(document.querySelector('[data-testid=boiler-problem]')?.textContent ?? '')`);
+	check(true, 'a boiler fault shows as a problem row on the home page');
 	boilerPatch = { Present: true, Fault: false, FaultCodes: [] };
 	await open('#/boiler', `document.querySelector('[data-testid=fault-state]')?.textContent.trim() === 'None'`);
 	check(
-		!(await tab.evaluate(`[...document.querySelectorAll('main .notice')].some((n) => /fault codes/.test(n.textContent))`)),
-		'a boiler with no fault code shows None and no banner'
+		!(await tab.evaluate(`document.querySelector('[data-testid=boiler-problem]') !== null`)),
+		'a boiler with no fault code shows None and no problem row'
 	);
 	boilerPatch = { Present: true, Fault: true, FaultCodes: [] };
 	await open('#/boiler', `document.querySelector('[data-testid=fault-state]')?.textContent.trim() === 'Fault, no code reported'`);
-	await open('#/', `[...document.querySelectorAll('main .notice')].some((n) => /fault without a code/.test(n.textContent))`);
-	check(true, 'a boiler fault without a code shows its own text on the boiler page and as a banner');
+	await open('#/', `/Boiler fault/.test(document.querySelector('[data-testid=boiler-problem]')?.textContent ?? '')`);
+	check(true, 'a boiler fault without a code shows its own text on the boiler page and as a problem row');
 	await open('#/boiler', `document.querySelectorAll('.hero dl > div').length === 3`);
 	// The readings under the flow temperature sit on the colour of the hero, not on a tile of the page.
 	check(
 		await tab.evaluate(`((cells) => cells.length === 3 && cells.every((d) => getComputedStyle(d).backgroundColor === 'rgba(0, 0, 0, 0)'))([...document.querySelectorAll('.hero dl > div')])`),
 		'the return, hot water and outside readings of the boiler page have no tile background'
+	);
+	// The time of the report stays the same in every answer: only the clock of the page can move its age.
+	boilerPatch = { Present: true, ReportAt: new Date(Date.now() - 40_000).toISOString() };
+	await open('#/boiler', `document.querySelector('[data-testid=report-age]')`);
+	const ageAtOpen = await tab.evaluate(`document.querySelector('[data-testid=report-age]').textContent`);
+	check(
+		await tab.waitFor(`document.querySelector('[data-testid=report-age]').textContent !== ${JSON.stringify(ageAtOpen)}`, 12_000).then(() => true, () => false),
+		`the age of the last boiler report grows while no new report arrives (${ageAtOpen})`
 	);
 	boilerPatch = null;
 
@@ -1149,7 +1166,20 @@ try {
 	check(zoneDay.samples.length === 1, `the daemon holds a sample of the room (${zoneDay.samples.length})`);
 	await open('#/zones/8', `document.querySelector('[data-testid=report-link]')`);
 	check(await tab.evaluate(`document.querySelector('[data-testid=report-link]').getAttribute('href') === '#/zones/8/report'`), 'a room screen links to its report');
+	// The browser takes a time zone whose date is not the date of the plant (UTC+1 in the seed):
+	// the report and the consumption page show the days of the plant.
+	const plantHour = (new Date().getUTCHours() + 1) % 24;
+	await tab.call('Emulation.setTimezoneOverride', { timezoneId: plantHour >= 11 ? 'Etc/GMT-14' : 'Etc/GMT+10' });
+	const browserDate = await tab.evaluate(`((d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'))(new Date())`);
+	const plantDate = new Date(Date.now() + 3_600_000).toISOString().slice(0, 10);
+	check(browserDate !== plantDate, `the browser date is not the date of the plant (${browserDate}, ${plantDate})`);
 	await open('#/zones/8/report', `document.querySelector('main svg[role=slider]')`);
+	const [plantY, plantM, plantD] = plantDate.split('-').map(Number);
+	const plantDay = new Intl.DateTimeFormat('en-US', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(Date.UTC(plantY, plantM - 1, plantD));
+	const [dayLabel, chartLabel] = await tab.evaluate(
+		`[document.querySelector('main .day-label').textContent.trim(), document.querySelector('main svg[role=slider]').getAttribute('aria-label')]`
+	);
+	check(dayLabel === 'Today' && chartLabel.endsWith(`, ${plantDay}`), `the room report opens on the today of the plant (${dayLabel}, ${chartLabel})`);
 	check(await tab.evaluate(`document.querySelectorAll('main .stat-tiles > div').length >= 3`), 'the room report shows the stats and the chart of today');
 	check(await tab.evaluate(`[...document.querySelectorAll('main .day-nav button')].slice(0, 2).every((b) => b.disabled)`), 'the report of the first day offers no other day');
 	await tab.evaluate(`document.querySelector('main svg[role=slider]').focus()`);
@@ -1175,6 +1205,20 @@ try {
 	check(await tab.evaluate(`document.querySelector('[data-testid=energy-link]').getAttribute('href') === '#/boiler/energy'`), 'the boiler page links to the consumption page');
 	await open('#/boiler/energy', `document.querySelector('main svg[role=slider]')`);
 	check(true, 'the consumption page shows the chart of the month');
+	// The plant passes into the month after the one of the browser, as at the midnight of a first day.
+	const plantMonthStart = new Date(Date.UTC(Number(browserDate.slice(0, 4)), Number(browserDate.slice(5, 7)), 1));
+	const plantMonthName = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(plantMonthStart);
+	energyPatch = { to: plantMonthStart.toISOString().slice(0, 10) };
+	await open('#/boiler/energy', `document.querySelector('main .month-nav .period')`);
+	const [shownMonthName, nextOff] = await tab.evaluate(
+		`[document.querySelector('main .month-nav .period').textContent.trim(), document.querySelector('main .month-nav .next').disabled]`
+	);
+	check(
+		shownMonthName === plantMonthName && nextOff,
+		`the consumption page opens on the month of the plant and offers no later month (${shownMonthName}, browser on ${browserDate})`
+	);
+	energyPatch = null;
+	await tab.call('Emulation.setTimezoneOverride', { timezoneId: '' });
 	// The notice of a stopped fuel counter names its reason, and links to the setup only for a missing fuel flow.
 	const energyNow = (await api(daemon.base, 'boiler')).energy;
 	const gasReason = async (reason) => {
@@ -1284,6 +1328,46 @@ try {
 	await tab.waitFor(`document.querySelector('details.table-twin tbody tr')`, 4000);
 	check(await tab.evaluate(`document.documentElement.scrollWidth <= window.innerWidth`), 'on a phone the open table of the consumption page keeps the page width');
 	await tab.viewport(1280, 900);
+
+	// A plant without a boiler connection: no circuits section, a note for circuits that remain, and the consumption page goes back to Settings.
+	const setNoBoiler = (value) =>
+		fetch(`${daemon.base}/api/install/boiler`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ no_boiler: value }) });
+	// The thermostat is in two rooms, so two rows share its open state: open the first one only.
+	const thermostatModule = async () => {
+		await tab.evaluate(`document.querySelector('#device-a205 .head[aria-expanded=false]')?.click()`);
+		await tab.waitFor(`document.querySelector('#device-a205 .module dl')`, 4000);
+		return tab.evaluate(`!!document.querySelector('#device-a205 [data-testid=module-select]')`);
+	};
+	await open('#/devices', `document.querySelector('#circuits-title')`);
+	check(await thermostatModule(), 'with a boiler connection the thermostat with no interface module id offers the choice of one');
+	await setNoBoiler(true);
+	await open('#/devices', `document.querySelector('[data-testid=circuits-hidden]') || document.querySelector('[data-room="none"]')`);
+	await sleep(500);
+	check(await tab.evaluate(`!document.querySelector('#circuits-title')`), 'without a boiler connection the devices page has no circuits section');
+	check(!(await thermostatModule()), 'without a boiler connection the thermostat with no interface module id offers no choice of one');
+	// A relay id held without a boiler connection offers its clear, which asks first.
+	await fetch(`${daemon.base}/api/install/devices/a205/interface_module`, {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ module: 1 })
+	});
+	await open('#/devices', `document.querySelector('[data-testid=circuits-hidden]') || document.querySelector('[data-room="none"]')`);
+	await thermostatModule();
+	await tab.waitFor(`document.querySelector('#device-a205 [data-testid=module-clear]')`, 4000).catch(() => {});
+	check(await tab.evaluate(`!!document.querySelector('#device-a205 [data-testid=module-clear]')`), 'without a boiler connection a thermostat that holds an id offers its clear');
+	await click('#device-a205 [data-testid=module-clear]');
+	await tab.waitFor(`document.querySelector('dialog[open] button.primary')`, 4000);
+	await tab.evaluate(`document.querySelector('dialog[open] button.primary').click()`);
+	check(await toast('Interface module id cleared'), 'the clear of the interface module id ends with its toast');
+	check((await api(daemon.base, 'install/devices/a205/interface_module')).cleared === true, 'the daemon holds the cleared id');
+	await open('#/boiler/energy', `document.querySelector('details.table-twin')`);
+	check(
+		await tab.evaluate(`document.querySelector('main .section-link').getAttribute('href') === '#/settings'`),
+		'without a boiler connection the consumption page goes back to Settings'
+	);
+	check(await tab.evaluate(`!document.querySelector('main a[href="#/boiler/setup"]')`), 'without a boiler connection the consumption page has no link to the boiler setup');
+	await setNoBoiler(false);
+	await open('#/devices', `document.querySelector('#circuits-title')`);
 	await open('#/settings', `document.querySelector('[data-testid=history-switch]')?.checked`);
 	await click('[data-testid=history-switch]');
 	await tab.waitFor(`document.querySelector('dialog[open] button.primary')`, 4000);

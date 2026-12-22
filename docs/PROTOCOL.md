@@ -77,13 +77,26 @@ owner. It never consumes a member's `h/<home>/z/N/act`. The observe works this w
   option, so an inner `/` stays inside that option.
 - `coap_sub_add`@0x218ac stores the path in a field of 5 bytes, so the path with its slash has
   at most 4 characters. It calls `coap_sub_remove_match`@0x21850, which frees every
-  subscription with the same peer, port and path. The thermostat has one observe slot per zone
-  (11 slots) and keeps one outgoing subscription per peer, port and path. When several zones
-  name the same URI, each registration deletes the one before, and the other slots lapse into
-  their fallback and register again in a loop (seen on the plant with zones 1, 3 and 8). With
-  the coordinator as owner, freedo writes `/z<N>` in `6040` of owned zone N (`/z1`, `/z8`,
-  `/z10`), `N` of at most 2 digits, and the legacy `z/p` with no query stays an accepted
-  request for a thermostat that holds an older document.
+  subscription with the same peer and port whose stored path is a prefix of the new path
+  (`memcmp` over the stored length, static analysis). The thermostat has one observe slot per
+  zone (11 slots). When several zones name the same URI, each registration deletes the one
+  before, and the other slots lapse into their fallback and register again in a loop (seen on
+  the plant with zones 1, 3 and 8). With the coordinator as owner, freedo writes a path of its own
+  in `6040` of each owned zone: `/z<NN>`, `N` in two digits (`/z01`, `/z08`, `/z10`). No such path
+  starts with another, so no registration frees the entry of another zone. With `N` of no leading
+  zero (`/z1`, `/z10`), each registration of `/z10` freed the entry of `/z1`: zone N (1 to 9)
+  collided with the zones N0 to N9. Seen on a plant with zones 1 and 10 on 2026-12-03: after each
+  reload of the observe table the thermostat registered `/z1`, then `/z10` 30 s later, answered the
+  next notification of zone 1 with an RST, and registered `/z1` again 30 minutes later. A
+  registration of `/z1` does not free `/z10`: the compare runs over the 4 bytes of the stored
+  `/z10`. On the same day and plant, with the two-digit form, the thermostat registered `/z01`,
+  `/z02`, `/z03`, `/z05`, `/z08` and `/z10` in 30 s and took the notifications of each zone after
+  that, with no RST. `coap_uri_parse`@0x1d920 reads no character of the path. On 2026-12-02 the
+  two-digit form failed in two runs on that plant: the thermostat registered `/z08` and `/z10` and
+  never the other four. Those runs used a bridge that damaged weak frames (see "Weak frames and the
+  RX FIFO read"), and the thermostat is the weakest device of that plant, at -88 dBm. That the
+  damage was the cause is not proven. A request can use both forms, and the legacy `z/p` with no
+  query stays an accepted request for a thermostat that holds an older document.
 - A notification matches its subscription by token alone (`coap_sub_find_by_token`@0x2181c).
   `coap_sub_notify_dispatch`@0x21930 drops a notification whose Observe value equals the last
   one and accepts a lower one, so each notification of a registration needs a new value.
@@ -109,17 +122,65 @@ owner. It never consumes a member's `h/<home>/z/N/act`. The observe works this w
   GET came back every two minutes, and the thermostat held 100 % for 25 minutes.
 - When the deadline lapses, the thermostat only GETs again under a new token. The demand it
   stored stays until a new notification arrives.
+- A notification under a token that the thermostat does not hold gets an empty RST with the
+  MID of the notification (`coap_sub_notify_dispatch`@0x21930, `coap_send_simple_response`@0x21770).
+  This path changes no state. No other path of the thermostat sends such an RST. On the plant
+  the logs hold 56 of them, each for a notification under a dead token.
+- A slot waits for its registration in two states with no timeout (5 and 9). Only the callback
+  of the answer moves it (`coap_observe_notify_handler`@0x29048). One registration runs at a time:
+  a slot sends only when `busy` (0x2000656c) is free or its own, else it waits 120 s. When
+  another slot frees the entry of a slot in state 5 or 9 (a stale handle at expiry, or the
+  prefix match above), the callback never comes. That slot stays in the state. If `busy` names
+  it, no slot registers again. The thermostat has no retry counter and no give-up path. The
+  fallback report `6400` does not follow: a subscription that another slot freed writes none.
+  The block itself is an inference from the code. The logs show its effect: a boiler that
+  ignored the rooms of a thermostat for 19 hours.
+- Two things clear this state. A `d/config` answer with a body (`2.05`) reaches
+  `config_report_response_handle`@0x1e4b4, which raises attribute 0x16c, and
+  `coap_observe_config_load` frees all entries and sets `busy` free. A reboot does the same
+  (init). A `2.03` returns before that. No message from freedo clears a lost slot: its token is
+  unknown to the thermostat and no transaction is open. The thermostat may GET `d/config`
+  again at its next hourly check. The time of that GET after a trigger is not readable
+  statically.
 - The thermostat reads `h/<home>/z/N/config` again, a conditional GET with the ETag, after
   each of its `d/config` polls: hourly, or within seconds after a write to its own
   `d/config`. It accepts the coordinator as owner.
 
 As owner, freedo answers the registering GET with an ACK `2.05` that carries Observe (a
 sequence number above 0) and Max-Age 1800, and registers the requester and its token for the
-zone. A new registration of the same requester for the same zone replaces the old one. After that it sends a NON `2.05`
+zone. A new registration of the same requester for the same zone replaces the old one, and
+drops the notifications of the old token that wait in the queue. After that it sends a NON `2.05`
 under that token, with the next sequence number, Max-Age 1800 and the measure, each time the
 measure changes and at least every 10 minutes. A GET with no Observe option gets the plain
 `2.05` with Max-Age 1800. A change of the owner sends the thermostat that is the heat source
 of the zone its re-read trigger (`TestZoneMeasureObserve`, `TestOwnerChangeRereadsHeatSource`).
+
+freedo keeps the MID, zone and token of the last 16 notifications that it queued to each
+requester, no older than 15 minutes. It records a notification when it queues it, so a
+notification that a newer one superseded in the queue also takes one of the 16 places. An
+empty RST (type RST, code 0.00) from that requester with one of these MIDs, while the observer
+of that zone still holds that token, marks the observer lost. A lost observer gets no
+notification, and its queued notifications that are not on the air are dropped. An RST for an
+older token, a MID that freedo did not queue, or from another node changes nothing. A new
+registration clears the lost mark. The daemon log and the API show both changes (see
+[OPERATION.md](OPERATION.md#lost-zone-observations)).
+
+The thermostat matches a notification by its token alone (`coap_sub_find_by_token`). Its
+tokens are one byte, and they start again at `01` after a reboot. A notification of zone A
+under a token that the thermostat now uses for zone B is taken as the measure of zone B, with
+no RST. So when a requester registers a zone under a token, freedo marks lost each observer
+of that requester for another zone that still holds that token, and drops its queued
+notifications that are not on the air. The observer of the other zone stays lost until its
+zone registers again (`TestRegistrationUnderHeldTokenMarksOtherZoneLost`).
+
+A thermostat learns a changed `6040` path through its `d/config`. The ETag of that document
+hashes the `6040` endpoints of the zones that the thermostat serves (`measureETagInput`). When
+an endpoint changes, the rebuilt document has another ETag than the stored one, and freedo
+queues the re-read trigger (an empty `PUT d/config`) as for any moved ETag
+(`TestRestoreWithOtherETagQueuesRereadForOwnedZone`). The thermostat GETs `d/config` with its
+old ETag, gets `2.05`, and reloads its observe table. Its slots then register on the new
+paths. Without the trigger the same `2.05` follows its next hourly check. A read of the zone
+document alone does not move the slots.
 
 Tag `2040` never appears in these frames.
 
@@ -174,8 +235,10 @@ on three zones, the other room zones at the default) shows:
 The app capture holds the switch to home of zones that carry a manual overlay at
 5.00 C (`6240=2 6260=1 6280=500`, no `6440`). The return restates that slot as it
 was. A room zone whose overlay the user cancelled in away reads and takes
-`6160=2 61e0=0 6240=0` with no `6260` or `6280`. No capture holds a room overlay
-set in away.
+`6160=2 61e0=0 6240=0` with no `6260` or `6280`. A capture of 2026-12-03 holds a
+room overlay set in away: `6160=2 6180=0 6020=1 61e0=0 6240=2 6260=1 6280=<target>
+62e0=0 6440=0001`, with no `6200`. At the switch to home the cloud wrote that zone
+`6160=1 61e0=1 6200=<program> 6240=2 6260=1 6280=<target>` with no `6440`.
 
 Tag `6440=0001` marks the start or the end of an overlay: a manual set, a
 cancel, a return to schedule. A write that updates a running overlay omits it.
@@ -202,8 +265,13 @@ function adds `6440` to a room zone with no overlay when the new `61e0` and
 `6200` differ from the held ones, compared on the wire. The held target is the
 head of the newest write queued to the writer, else the head in the zone cache.
 An unknown held target counts as a change. A schedule block change goes out
-through `EnqueueZoneRewrite` and carries none, because no capture shows a block
-boundary. Reads of `z/s` restate the same head. Preheat before arrival has
+through `EnqueueZoneRewrite` and carries none. A capture of 2026-12-03 holds a
+block boundary on the commercial bridge: the cloud wrote `6160=1 6180=0 6020=1
+61e0=1 6200=<new program> 6240=0 62e0=0` with no `6440`, 10 s before the time of
+the block. An edit of the program that changes the block in force is different
+there: the cloud wrote the same block with `6440=0001`, 0.3 s after the API call.
+freedo sends that change with no `6440` (`tickHomeState`, preset change). Reads
+of `z/s` restate the same head. Preheat before arrival has
 no tag on this plane.
 
 A timer is `6240=3` (`until_next`) with the setpoint of the overlay. No duration
@@ -231,9 +299,12 @@ switch between home and away, whichever comes first. A timer and a next block
 share 3, because no deadline goes on the air. freedo writes the rule
 `until_auto_change` as `6240=1`. It arms a timer for the next block (none
 without a program). It ends the overlay at the switch between home and away with
-the write of an elapsed timer. The capture holds no end of a `TADO_MODE`
-overlay, so that end write is the timer expiry, not a read value. The capture is
-a room zone: hot water takes `6240=1` by analogy.
+the write of an elapsed timer. That capture holds no end of a `TADO_MODE`
+overlay. A capture of 2026-12-03 holds one, at a switch to away: the cloud wrote the away block
+(`6160=2 61e0=0 6240=0 62e0=0`) with no `6440` to the zone of the overlay, and the same block
+with `6440=0001` to the zones with no overlay. So the end write has the shape of an elapsed
+timer, with the block of the new mode. Both captures are room zones: hot water takes `6240=1`
+by analogy.
 
 A manual change on a valve (the wheel) is a device overlay. The valve sends
 `CON PUT h/<home>/z/N/overlay` with `6280` (the new setpoint), `6240=2` and
@@ -268,20 +339,23 @@ different overlay is a new change, and the zone takes it
 `TestDeviceOverlayHoldsAgainstABehindMember`). The rule is in memory only: after
 a restart, a report of the program ends the overlay again.
 
-The elected reporter sends `DELETE h/<home>/z/N/overlay` with no body when the
-`6240` of the zone goes to 0 on the device. The builder picks DELETE on `6240=0`
-and PUT with the block otherwise (valve 0x11d1c, thermostat 0x11a94). The
-response handler (valve 0x117d0) clears the flag on any code. No capture holds
-the DELETE. freedo answers `2.05`, writes `6240=0` into the zone block and the
-reporter's block, drops the overlay timers of the zone, and restates the queued
-zone writes in overlay auto (`endDeviceOverlay`,
-`TestDeviceOverlayEndRestatesQueuedZoneWrites`, `TestDeviceOverlayEndedOnDevice`).
+The elected reporter sends `DELETE h/<home>/z/N/overlay` with no body when the `6240` of the zone
+goes to 0 on the device. The builder picks DELETE on `6240=0` and PUT with the block otherwise
+(valve 0x11d1c, thermostat 0x11a94). The response handler (valve 0x117d0) clears the flag on any
+code. A capture of 2026-12-03 holds one DELETE on the commercial bridge: a valve whose `6240` went
+to 0 through a push of the old zone owner sent it, and got `4.04` 1.8 s later. The cloud held no
+overlay of that zone then. freedo answers `2.05`, writes `6240=0` into the zone block and the
+reporter's block, drops the overlay timers of the zone, and restates the queued zone writes in
+overlay auto (`endDeviceOverlay`, `TestDeviceOverlayEndRestatesQueuedZoneWrites`,
+`TestDeviceOverlayEndedOnDevice`).
 
 A room off overlay carries `6260=0` and no `6280`. The capture of the app action
 "off until the next time block" holds
 `6160=1 6180=0 6020=1 61e0=1 6200=07d0 6240=3 6260=0 62e0=0 6440=0001`. The valve
 answers `2.04` and republishes `z/s?lid=N` with `6260=0`. freedo writes the same
-shape with `6240=2` for a manual off. No capture holds that variant. Zone
+shape with `6240=2` for a manual off. A capture of 2026-12-03 holds that variant
+from the cloud: `6160=1 6180=0 6020=1 61e0=1 6200=<program> 6240=2 6260=0 62e0=0
+6440=0001`. Zone
 rewrites and `62e0` writes restate `6260=0` from the zone cache.
 
 A rewrite behind a write that the node has not taken yet restates that write.
@@ -340,15 +414,15 @@ that carried the 5.xx. It waits for the retry deadline of the daemon on an
 explicit dispatch, else 2 s (the CoAP `ACK_TIMEOUT`). Each 5.xx costs one try
 (`TestServerErrorWaitsForTheRetry`).
 
-Every coordinator `z/s?id=N` write restates the whole block. A newer write to the
-same zone on the same device replaces a queued write that is not on the air. So a
-device that is off the air takes the newest state only. A queued write with
-`6440` or a zone configuration tag (`6060`, `6340`, `6400`) stays when the newer
-write lacks it, because those tags mark an event (`supersedeZoneWrites`,
-`TestSilentDeviceKeepsOneZoneWrite`). The same holds for `d/config`: the newest
-document replaces the queued ones, because each write homes the motor of the
-valve. Child lock, calibration, `d/dbg2/tlvs` and firmware writes all go out in
-order.
+Every coordinator `z/s?id=N` write restates the whole block. A newer write to the same zone on the
+same device replaces a queued write that is not on the air. So a device that is off the air takes
+the newest state only. A queued write with `6440` or a zone configuration tag (`6060`, `6340`,
+`6400`) stays when the newer write lacks it, because those tags mark an event
+(`supersedeZoneWrites`, `TestSilentDeviceKeepsOneZoneWrite`). The same holds for `d/config`: the
+newest document replaces the queued ones, because each write homes the motor of the valve. A capture
+of 2026-12-03 shows the stroke on the commercial bridge: 11 s after a `PUT d/config` a valve
+reported `0265`=0 and `0294`=0, 24 s later 1880 and 1899, and 11 s after that 192 and 211, its
+values of before. Child lock, calibration, `d/dbg2/tlvs` and firmware writes all go out in order.
 
 The byte-exact fixtures hold the away shape of a zone at the default alone:
 `6160=02`, `61e0=00`, no `6200`, and a return-to-schedule downlink (`6240=0`)
@@ -371,9 +445,23 @@ apart. A write that ends one overlay leaves the other deadline in place
 on the zone that it names. A deadline ends when the node takes the write that
 ends its overlay: the return to schedule, a mode, or an overlay with no duration.
 Until then the node still runs the overlay. So a tick that finds a write to the
-zone queued adds none. A return that the retry limit or a 4.xx drops leaves the
-deadline due for the next tick (`TestDroppedReturnKeepsTimer`,
+zone queued adds none. A return that the retry limit or a 4.xx other than 4.00 and
+4.02 drops leaves the deadline due for the next tick (`TestDroppedReturnKeepsTimer`,
 `TestModeEndsTimer`). A reload that removes a zone drops its deadlines.
+
+A node that answers a write that arms or ends a deadline `4.00` or `4.02` takes no
+resend: `PUT z/s` answers `4.02` for a bad query or a zone id missing from the zone table
+of the node (see "Zone with no device that has role bit 3"), and it never answers `4.00`.
+freedo closes that deadline, also in the stored state. The deadline is the one the
+refused write armed (a boost, a timed setpoint, a hot-water overlay) or ends (the return
+of an elapsed timer, a mode, a return to schedule). The zone cache takes a block only when
+the node takes the write, so the zone stays as the node holds it. freedo logs one warning
+with the node, the zone, the code and the kind of the write. It says "zone id unknown to
+the device (stale zone table)" for `4.02` and "bad request" for `4.00`. It also queues the
+`d/config` re-read trigger for the node, at most once per hour for a node, also when
+another path queued a trigger. Any other failure keeps the retry above
+(`TestTimerReturnRefusedClosesTheTimer`, `TestTimerStartRefusedClosesTheTimer`,
+`TestTimerRefusedRereadsOncePerHour`).
 
 The node cache holds one heating block per node and records the zone that it came
 from. A write to another zone of the same node restates the zone cache instead.
@@ -520,7 +608,9 @@ Tag `015a` closes the document. Tag `021a` is the constant `0000`. Tags `013f`
 and `02b2` appear in no capture. freedo emits `013f` only when a caller sets it,
 and `02b2` in every document of an installation. Both go between `02b3` and
 `021a`. A field that the coordinator never saw goes out with the captured
-default: `0143`=0, `0149`=0, `0158`=`0200`.
+default: `0143`=0, `0149`=0, `0158`=`0200`. Bit 9 of `0158` is the "dazzle mode"
+of the tado app: the cloud writes `0200` with the mode on and `0000` with it off
+(capture of 2026-12-03).
 
 The document of the wall thermostat is shorter:
 `0143 0140 015d 015c 02b3 015e.. 0158`, with no `021a`, no `0149` and
@@ -532,21 +622,95 @@ it again. The thermostat has no motor, so the read homes nothing.
 Tag `015d` is the id of the interface module of the device. It has no default.
 Every valve document carries 112 (0 reads as 112). Any other value leaves the
 valve without its controller after the next restart, and `7fff` tears it down.
-On the wall thermostat, the id selects the STM32 firmware overlay that the nRF52
-reflashes. The installed id is 71. The id 112 matches no image and stops the
-boiler interface. The commercial bridge serves 71 to the thermostat and 112 to the
-valves. The thermostat reports its own id in `h/<home>/hvac/codes`.
+The id 112 matches no thermostat image and stops the boiler interface.
 
-freedo learns the id from that report, or from a `d/config` document held for the
-thermostat. It refuses 0, 112, `7fff` and every id outside the family table of
-`tado/interface_module.go`. It stores the id (table `interface_module`). It learns
-202 (stub, no bus) and the relay ids 1, 5, 6, 7, 9 after another family, with a
-warning in `/api/health` `interfaceModuleIssues`. A refused id in the stored state
-is dropped at restore, logged as `interface-module-dropped` and listed there as
-refused. The boot goes on. Until the id is known, freedo holds no document for the
-thermostat, and `/api/health` names it in `interfaceModuleUnknown`. Its
-`d/config` GET gets `2.05` with the installation document without `015d`
-(`withheldModuleDocument`), which freedo does not hold.
+On the wall thermostat the id selects the STM32 firmware image. The only source
+is the nRF52 record `015d` (flash pages 0xf2 and 0xf3). Three writers exist: the
+tag callback of the `d/config` document (0x1e33e), the factory reset (0x313fc,
+value 0) and the default builder (0xad28, value 0 when the record is absent). The
+thermostat does not detect the module. The registry of ids is the nRF52 table at
+0x59fb4. Each image is the base image plus one overlay for the id, and the
+`hvac/codes` report echoes the record: it holds no fact of its own.
+
+- A `d/config` 2.05 with Block2 number 0 first writes attribute `016c` (0x1e532).
+  That write erases the config store (pages 0xf2 to 0xfb) and loads the factory
+  defaults. The callback then stores only the tags of the body. A body without
+  `015d` therefore deletes the id. A 2.03 changes nothing (0x1e4f0). The wipe also
+  deletes the ETags of `c/N/config`, so that GET is unconditional after each
+  `d/config` 2.05.
+- The id takes effect at event `016d`, which the thermostat raises when a
+  `c/N/config` 2.05 completes (0x1cf50). The supervisor (0x1b7d4) then stops the
+  STM32 link and starts the flasher (0x30cd4). The flasher puts the STM32 in its ROM
+  bootloader, reads 512 pages of 128 bytes and rewrites each page that differs
+  from the image of the id. Both interface managers restart with the id. No reboot
+  is needed. The nRF52 boot applies the id too (0x1b8b4).
+- A wrong id costs the STM32 application until a valid id is served. An id in no
+  table makes the flasher erase and write pages from a buffer it did not fill. The
+  ROM bootloader stays, so a valid id repairs it. An id that the flashed overlay
+  does not know starts no module. No code changes `015d` after a bus error.
+- An absent record makes the flasher use 200 (0x30ac0). The nRF52 manager reads
+  `7fff` (0xfb82) and starts no module (0xfd70), so nothing drives the relay
+  again and it keeps its last state. The STM32 link starts: 0x1b77c answers 1 for
+  `7fff`. The `hvac/codes` report leaves the tag out. A stored 0 is the hardware
+  default on the nRF52 (0xfd50, 0x12ee4: 200 for hardware type 0x0d, else 1) and
+  200 on the STM32. The hardware type is attribute `000a`, byte 0x6a of the
+  factory page at 0x7f000. The analysed thermostat holds type 2. Type 0x0d skips
+  the flasher and the STM32 link at boot.
+- After the wipe of a `d/config` 2.05, the default builder runs only when the body
+  has no `015c` or every `015e` zone id is 0 (0x1e5be to 0x1e61a). The boot path
+  (0xea64) runs it only when `015c` is absent. A body with `015c` and one `015e`
+  record of a nonzero zone therefore leaves `015d` absent.
+- The commercial bridge has no code that reads or writes `015d`. The cloud builds
+  the document: every captured thermostat document carries 71.
+
+The ids and what they select:
+
+| Ids | Family | What starts |
+|---|---|---|
+| 71 | `opentherm` | OpenTherm driver |
+| 80, 83 | `ebus_a` | eBUS A driver (variant 1 for 80, 2 for 83), own eBUS address 0x10 for 80 |
+| 121 | `ebus_b` | eBUS B driver |
+| 4, 122 | `ebus_c` | two eBUS C drivers |
+| 20, 22, 23, 24, 50 | `km` | KM-Bus and Bosch drivers |
+| 41, 43, 44 | `ht_bus` | HT-Bus driver |
+| 120 | `ems` | UBA (EMS) driver |
+| 100, 110, 111, 123 | `bsb` | BSB drivers |
+| 31, 32 | `scom` | SCOM drivers |
+| 3, 10, 11, 12, 30, 40, 42, 60, 61 | `analog` | Vaillant analog PWM drivers |
+| 1, 5, 6, 7, 9 | `relay` | the nRF52 relay module (0x5bd78), no STM32 bus driver. The relay switches at each change of the heat demand across 5 % (0xa944: on 0xa6b0, off 0xa8b4) |
+| 0, 200 | `none` | no STM32 bus driver: the eBUS A image with null functions. 0 is the hardware default (see above). 200 (record 0x5bd9c) drives the relay into its heat demand state five times when the module starts (0xab48, 0xab0c), and never again. freedo refuses 0 and 200 in the PUT |
+| 202 | `stub` | two functions that return 1, no bus |
+
+freedo holds the same table in `tado/interface_module.go`. It refuses 0, 112,
+`7fff` and every id outside the table. It stores the id (table
+`interface_module`) and learns it from the `hvac/codes` report only while it holds
+none. It also learns it from a `d/config` document held for the thermostat. The
+stub id is learned with a warning in `/api/health` `interfaceModuleIssues`. A
+refused id in the stored state is dropped at restore, logged as
+`interface-module-dropped` and listed there as refused. The boot goes on.
+
+A report of an id other than the held one means that the thermostat has not
+applied the document yet, or that another coordinator wrote the id. freedo keeps
+its id, logs `interface-module-warning`, lists it in `interfaceModuleIssues` and
+queues the re-read trigger again, at most once in 10 minutes for each thermostat: a
+thermostat whose store already matches the served ETag answers each trigger with 2.03.
+An operator sets or changes the id with
+`PUT /api/install/devices/{ref}/interface_module` (see
+[API.md](API.md#interface-module-id)): that call is the only way to change a held
+id. The new document carries the id under a new ETag, with the re-read trigger.
+The thermostat reads it, raises `016d` and reflashes. It needs no reboot.
+`TestThermostatKeepsItsModuleAgainstAReport` covers the report.
+
+On a plant with `no_boiler` on, the same `PUT` with `"module": null` clears the id. freedo
+then serves a document without `015d` under a new ETag, with the re-read trigger. The 2.05
+wipes the store, so the thermostat holds no id: it starts no module, and its relay is not
+driven again. A thermostat on a plant without a boiler ran in this state on air. freedo
+refuses the clear for a thermostat in no zone: its document has no `015e` record of a nonzero
+zone, so the default builder would write 0 back, and 0 is the relay on hardware type 2. While
+the id is cleared, freedo learns no reported id: it logs `interface-module-warning` and queues
+the re-read trigger, at most once in 10 minutes. The database stores a cleared id as 0, which
+is never a held id. The id 200 does not replace the clear: it leaves the relay in its heat
+demand state. `TestClearedModuleServesTheDocumentWithout015d` covers the document.
 
 The thermostat gates every uplink after `d/config` on a `2.05` or `2.03` of it.
 The report pump (0xe6dc) skips the rest of the cycle while 0x1e6dc reports the
@@ -554,11 +718,22 @@ gate closed. The response handler (0x1e4b4) opens the gate only on `2.03` or a
 complete `2.05`. A 4.xx or 5.xx leaves it closed. The requests before the gate are
 `device_auth_post`, `factory_reset_put`, `fw_state_put` and `time_get`. None of
 them carries `015d`, so an error answer would keep `hvac/codes` from ever
-reporting the id. The tag handler of the document (0x1e2e8) writes only the tags
-that a body carries, so a body without `015d` keeps the id that the thermostat
-holds. Once the id is known, the served document carries it under a new ETag
-(`TestThermostatWithoutModuleServedWithout015d`), with the re-read trigger. No API
-writes the tag.
+reporting the id.
+
+Until freedo knows the id, it holds no document for the thermostat, and
+`/api/health` names it in `interfaceModuleUnknown`. The answer to its `d/config`
+GET depends on the ETag, because of the wipe above:
+
+- A GET with an ETag gets `2.03` with the same ETag and no body. The store and
+  the id stay, and the gate opens. A later block of a transfer is not answered
+  this way.
+- A GET with no ETag gets `2.05` with the installation document without `015d`
+  (`withheldModuleDocument`), which freedo does not hold. The thermostat has no
+  store worth keeping then, and the answer opens the gate.
+
+`TestThermostatWithoutModuleKeepsItsStoreOnAnETagGET` and
+`TestThermostatWithoutModuleServedWithout015d` cover both. No capture holds a
+thermostat `d/config` GET with an ETag, so both tests use synthetic frames.
 
 Tag `02b3` is the offline schedule enable. freedo sets it in every document that
 it serves or writes. The value is the one that a per-device write through
@@ -621,7 +796,11 @@ one empty `PUT d/config` without Block1 as the re-read trigger
 (`setConfigDocument`, the one writer of `cfgDoc`). These changes do it: a `0140`
 write, a flow limit (the ETag hashes the served `2040` values), an installation
 reload (`015e`, election, zones, `02b3`, `02b2`), a DST transition, a cleared
-per-device `02b3`, a restore and a learned `015d`. A change that keeps the ETag
+per-device `02b3`, a restore and a learned `015d`. A restore queues the trigger
+when the rebuilt document has another ETag than the one held before. A restore
+that changes the interface module id queues it in any case and logs a warning with
+both ids (`TestRestoreThatChangesTheModuleWarnsAndQueuesTheReread`): the restored
+document can carry the ETag of the restored backup. A change that keeps the ETag
 queues nothing. A trigger that waits in the queue, not on the air yet, covers
 later changes (`TestThermostatRereadOnEveryETagChange`). The GET after it earns a
 2.05, and after a 2.05 the thermostat GETs `c/<N>/config`.
@@ -633,8 +812,17 @@ body through the per-tag callback at 0x1e2e8. The callback hands `0140` to
 `cfg_set_and_report` (0x1e346), then stores the ETag of the option in `015a`
 (`TestThermostatCalibOffsetServed`). A write that moves any other tag stays
 refused. The callback takes `02b2`, `02b3` and the rest too, but the installation
-owns them. The thermostat registers `d/dbg2/tlvs` too, but no capture and no trace
-shows it apply a record there, so mode `dbg2` stays refused on the thermostat. No capture shows the thermostat apply a served `0140`.
+owns them. The thermostat registers `d/dbg2/tlvs` too, and its image holds the store and the
+`0140` handler of the valve (see "Debug resources"). No capture shows it apply a record there, so
+mode `dbg2` stays refused on the thermostat.
+
+The commercial system changes the offset with the `d/config` document on both kinds of device
+(capture of 2026-12-03, a change of the offset in the tado API). The valve got `PUT d/config` with
+the new `0140` 1.5 s after the API call, answered `2.04`, read both documents again and homed. The
+wall thermostat answered `2.31` and `5.01` to the Block1 `PUT d/config`, read
+`d/<serial>/config` 5 s later (`0140` = -160 in place of -210), and its next `z/p` push, 15 s
+after the API call, read 19.49 C in place of 18.97 C. So the thermostat applies a served `0140`
+at once. No capture holds a `d/dbg2/tlvs` or `d/dbg/st` request of the commercial system.
 
 ### d/lock and d/identify write
 
@@ -659,42 +847,58 @@ that `configEtag` derives from the body.
 
 ### Debug resources
 
-The valve firmware registers `d/dbg/m` and `d/dbg2/tlvs` as CoAP receivers. The
-addresses below come from a static reading of `valve_nrf52_flash.bin`. No capture
-covers these paths. The wall thermostat registers the same receivers, with
-`d/dbg/st` (thermostat 0x1ec16).
+The valve and the wall thermostat both register `d/dbg/m` (GET, POST), `d/dbg/st` (GET, PUT) and
+`d/dbg2/tlvs` (PUT) as CoAP receivers. The addresses below come from a static reading of
+`valve_nrf52_flash.bin`, and of `thermostat_nrf52_flash.bin` where the text names the thermostat.
+The commercial coordinator sends none of these requests in any capture.
 
 `d/dbg/m` registers GET handler `coap_res_memread_handler`@0x2020c and POST
 handler `coap_res_stats_read_dispatch`@0x200a4. GET takes decimal `adr` and `len`
 query values. A nonnegative address selects a direct `memcpy`. Bit 31 selects the
 external SPI flash instead, at `adr & 0x7fffffff`. The length is truncated to 8
-bits. A missing or invalid query gets 4.00. An external-flash error gets 5.00.
+bits. A missing value, or one longer than 10 characters, gets 4.00. Text that is not a number
+parses as 0 or as its leading digits. An external-flash error gets 5.00.
 Success gets 2.05 with Content-Format 42. Below bit 31 no range check guards the
 copy, so freedo reads only inside the internal flash 0-0x7ffff, FICR and UICR
 0x10000000-0x10001fff and SRAM 0x20000000-0x2000ffff, or from the external flash
 (`debugMemoryReadable`).
 
+The response buffer holds 134 bytes. The CoAP engine hands every handler the buffer at offset
+0x88 of a transaction record with the capacity 0x86 (0x2342c), and cuts the answer to 134 bytes
+(0x247f6). The records are 4 elements of 272 bytes in a pool at 0x20007364. The GET handler copies
+`len` bytes with no check (0x20280), so a length above 134 writes up to 121 bytes after the
+buffer: into the next record, or into RAM from 0x200077a4 for the last record. freedo takes a
+length of 134 at most (`debugMemoryReadMax`).
+
 POST takes the decimal query `f` and dispatches to one of 12 readers at 0x38144.
-The response buffer holds 196 bytes. A missing `f` gets 4.00, an unknown one gets
+The dispatcher tells each reader that the buffer holds 196 bytes (0x200de). It holds 134, and
+the answer is cut to 134 bytes. A missing `f` gets 4.00, an unknown one gets
 4.04, and a reader failure gets 5.00. Success gets 2.05 with Content-Format 42.
 
 | `f` | Handler | Effect in the firmware |
 |---|---|---|
-| 1 | 0x201f6 | copy the request payload to the response |
+| 1 | 0x201f6 | copy the request payload to the response; a payload above 134 bytes overruns the buffer |
 | 2 | 0x14b54 | body `[start,count]`: read `count` consecutive CC110L registers |
 | 3 | 0x14b98 | body `[start,count,data...]`: write consecutive CC110L registers |
-| 4 | 0x14bdc | reset the CC110L, reload its 47-byte configuration and restore its channel |
-| 5 | 0x2019e | return the stack high-water mark as a big-endian u16 |
+| 4 | 0x14bdc | mask the GDO interrupts, reset the CC110L, reload its 47-byte configuration, enter RX and restore its channel |
+| 5 | 0x2019e | return the unused stack as a big-endian u16: the bytes from 0x20009b90 up to the deepest stack use (fill 0xAAAA at boot, 0xeb10) |
 | 6 | 0x2018c | return one byte: 64 minus the dispatch event-queue high-water mark |
-| 7 | 0x20180 | call `csl_tx_retry_arm(250)` |
-| 8 | 0x14c0c | sample CCA on 30 channels and return 30 count bytes; changes radio state |
+| 7 | 0x20180 | set the MAC parameter at 0x20000370 to 0, reset the MAC state and restore 0x80 after 250 x 128 RTC ticks (0x15f6c, 0x15928) |
+| 8 | 0x14c0c | body `[threshold -7..7, MAX_DVGA_GAIN 0..1, rounds]`: on each of 30 channels count the samples with carrier sense set, return 30 count bytes, then reload the CC110L configuration |
 | 9 | 0x201b0 | reset the diagnostic counters, including the MAC state-time and device attributes |
 | 10 | 0x201d8 | return 15 MAC state-time counters and two profiling counters as TLV |
 | 11 | 0x201ba | return 26 device diagnostic attributes as TLV |
-| 12 | 0x14cec | derive and write AGCCTRL1 and AGCCTRL2 from a three-byte body |
+| 12 | 0x14cec | write AGCCTRL1 and AGCCTRL2 from a three-byte body, with no check that the radio is off; the next reload of the configuration restores them |
 
 The resource is not read-only. Functions 3, 4, 7, 8, 9 and 12 change device state
 or radio behaviour. freedo sends none of these functions.
+
+Functions 10 and 11 are not free of side effects either. Each first clears 196 bytes from the
+start of the 134-byte buffer (0x105a0), so each call sets to zero the 62 bytes after the buffer:
+the head of the next transaction record, or RAM from 0x200077a4 for the last record. The pool
+hands out the lowest free record and clears a record when it hands it out, so the write does no
+harm while the next record is free. It can damage a transaction that is in flight in the next
+record. The answers of 2026-11-07 showed no such damage.
 
 Functions 10 and 11 first fold the elapsed RTC16 ticks of each active state into
 15 u32 accumulators at 0x200092f8 (0x17c50). The answer is a TLV stream in the
@@ -787,36 +991,82 @@ and the two states cover all the time. The `022f` delta equals the `0233` plus
 the `0239` delta stays below the `0238` delta (70 and 112).
 
 freedo reads functions 10 and 11 from valves only (`EnqueueDebugStats`) and names
-the tags as these tables do (`debugStatNames`). A state-time accumulator wraps
+the tags as these tables do (`debugStatNames`). The thermostat holds the same 12 function
+numbers (table 0x5a9f8), but its readers are not traced. A state-time accumulator wraps
 after 2^32 ticks, about 36 h, so freedo computes the time shares only from two
 readings less than 36 h apart (`DebugStatsShareBetween`). The CPU is either
 awake or in `WFI`, so the `0223` and `0224` deltas together must match the time
 between the readings. freedo refuses readings that do not, as after a restart.
 
-`d/dbg2/tlvs` registers only PUT handler `coap_res_tlv_write_handler`@0x20118.
-The per-record callback at 0x20088 byteswaps the tag and values of 2 or 4 bytes,
-then calls `cfg_store_set`. Other value lengths pass unchanged. An empty body gets
-4.00, a TLV parse error gets 5.00, and every parsed body gets 2.04.
+`d/dbg2/tlvs` registers only PUT handler `coap_res_tlv_write_handler`@0x20118 (thermostat 0x1e86c).
+The per-record callback at 0x20088 byteswaps the tag and values of 2 or 4 bytes, then calls
+`cfg_store_set`. Other value lengths pass unchanged. An empty body gets 4.00, a TLV parse error gets
+5.00, and every parsed body gets 2.04. The parser (0x105f4) calls back for each record as it goes:
+the records before a parse error are already written, and a truncated last record is ignored under a
+2.04.
 
-The parser limits each value to 19 bytes. It does not limit the record count to
-19. A zero-length value does not reach the callback. The handler has no tag
-whitelist. The provisioning, NVM and shadow-RAM backends decide whether to claim
-a tag. An unclaimed tag is dropped silently. A backend error does not reach the
-CoAP response, so 2.04 does not prove that a write was applied.
+The parser limits each value to 19 bytes. It does not limit the record count to 19. A zero-length
+value does not reach the callback. The handler has no tag whitelist. The provisioning, NVM and
+shadow-RAM backends decide whether to claim a tag (table 0x379f0, match functions 0xd5bc, 0xcb40 and
+0xcf9c). Each backend that claims the tag stores it, and the status of the last one wins. A backend
+error does not reach the CoAP response, so 2.04 does not prove that a write was applied.
 
-The callback reaches `cfg_store_set` through `coap_report_enqueue`@0xd8b0
-(0x20024, 0xdaee). `cfg_store_set`@0xfda0 walks the backend table at 0x379f0 and
-returns 0 when no backend claims the tag. `coap_report_enqueue` puts the record in
-the attribute report FIFO only when `cfg_store_set` returns 0. So a FIFO record,
-and any report built from it, proves only that no backend returned an error: an
-unclaimed tag gets one too. The NVM backend (match 0xcb40) claims `0140`, `0149`
-and `0158` from its id table at 0x37800. freedo takes the 2.04 as delivery of
-these three tags: a 2.04 without the write needs an NVM write error, which no
-answer and no report shows.
+The callback reaches `cfg_store_set` through `coap_report_enqueue`@0xd8b0 (0x20024, 0xdaee).
+`cfg_store_set`@0xfda0 walks the backend table and returns 0 when no backend claims the tag.
+`coap_report_enqueue` puts the record in the attribute report FIFO only when `cfg_store_set` returns
+0, and only a record of at most 4 bytes or one of the tags `00e7`, `00e9`, `019f`, `0293` and `20a0`
+to `20af`. So a tag that no backend claims is not stored, but its record still reaches the
+subscribers of the FIFO. A FIFO record, and any report built from it, proves only that no backend
+returned an error.
 
-Provisioning tag `0003` addresses the network key at page 1 offset 0x12. NVM tag
-`016c` formats the NVM store and reloads its defaults. freedo writes only `0140`,
-`0149` and `0158` through this resource (`dbg2Tags`).
+The NVM backend claims `0140`, `0149` and `0158` from its id table at 0x37800 (thermostat 0x5a0e8,
+the same 40 ids). It writes the record with a read-back and 3 retries (0xcc0a). The valve applies
+each of the three at once, with no restart and no `d/config` read, through a subscriber of the FIFO.
+The one of `0140` (0x2d38c) stores a signed 16-bit value and posts the event that reports the
+temperatures again. `0149` (0x25e70) and `0158` (0x2507c) reach the display code. `0140` is
+big-endian on the wire and counts hundredths of a degree: the cloud sends -50 for -0.5 C (capture of
+2026-12-03). No code clamps it, on this path or on the `d/config` path, and the sum with the
+measured value wraps at 16 bits.
+
+These three writes start no motor stroke, no restart and no `d/config` read, as far as a static
+trace shows. Only three subscribers of the valve take the tags: the two handlers above and one that
+takes every tag (0x28580). That one and the ten functions that it calls do nothing for the three
+tags (emulation of the code). The call closures of the handlers hold neither the motor state machine
+(0xa96c), nor the start of a motor move (0x13628), nor a reset (0x2db28, 0x340c0), nor the
+`d/config` and `z/config` clients (0x1f974, 0x2cb48, 0x10d68). The motor moves on tag `028f` = 1
+(calibration), on `01c6` and on `4080` (target). The trace does not cover a call through a pointer
+that the firmware builds at run time: a debugger with a breakpoint on 0x13628 would close that. No
+capture shows this write on air.
+
+The thermostat image holds the same `0140` handler (0x2ba44). Its nRF52 reads the temperature from
+an I2C sensor (task 0x2babc) and adds the stored value there, then reports the sum. It has a `0158`
+subscriber (0x25eba) and no handler of `0149`. The subscribers that take every tag do nothing for
+the three tags. So a `d/dbg2/tlvs` write of `0140` has the same effect on the thermostat as on the
+valve. freedo still refuses it there: the thermostat has no motor, and it applies a served `0140` at
+once (see "d/config write"). freedo takes the 2.04 as delivery of these three tags: a 2.04 without
+the write needs an NVM write error, which no answer and no report shows.
+
+`d/dbg/st` registers GET (valve 0x202ec, thermostat 0x1ea40) and PUT (0x203f0, 0x1eb44). Both take
+the decimal queries `tag` and `len` and answer 4.00 when one is missing. GET reads the tag from the
+store, or from a RAM copy of recent reports (43 tags in the valve, 52 in the thermostat), and
+answers 2.05 with Content-Format 42. It answers 4.00 for a tag that no backend claims and that
+the copy does not hold. PUT writes one record through the path of `d/dbg2/tlvs`. It takes the
+length from the query, up to 255 bytes in place of the limit of 19, and reads that many bytes
+from the start of the body with no check of the body length. It always answers 2.04. freedo
+sends neither.
+
+The two write resources reach every tag of a backend. The provisioning backend (write 0xd67e)
+commits to flash the tags `0001` to `0004`, `0006` to `0008`, `000a`, `000b`, `000d`, `000f`, `0034`
+to `003c` and `016a`. Tag `0003` is 16 bytes at page 1 offset 0x12 (descriptor table 0x37894,
+flash 0x7f012). It is the frame key: the start copies it to the CCM key buffer (0xae80), the
+start of a pairing puts the constant `tado pairing key` there (0xbff0), and the pairing answer
+writes the received key to the tag (0xbf5e). Tag `0002` is the AES key that unwraps a received
+key. NVM tag `016c` formats the
+NVM store and reloads its defaults, `016d` builds the zone bindings again, and the ranges `6000` to
+`63ff` and `8000` to `85ff` hold the node and zone tables. The shadow-RAM backend claims `01b5`,
+`01b6`, `021a`, `0276`, `0222`, `013f`, `0298`, `0275`, `0291`, `0292`, `0293`, `01d6` to `01d9`
+(the endpoints of `z/extui`, 52 bytes each) and `20a0` to `20af`. freedo writes only `0140`,
+`0149` and `0158` through `d/dbg2/tlvs` (`dbg2Tags`).
 
 ### Pairing
 
@@ -1139,11 +1389,492 @@ No captured answer to a direct GET carries Content-Format: `d/config`,
 zone-plane answers (`z/s?lid=N`, `z/p?lid=N`) keep Content-Format 42, as
 captured.
 
+### Zone owner, measure and state pushes
+
+These facts come from static analysis of the valve image (V) and the wall thermostat nRF52
+image (T). A capture of zones with several members on the commercial bridge confirms a part of
+them: see "Capture of 2026-12-03" at the end of this section. All zone-plane
+requests come from one protothread (V 0x28824, T 0x27c7c, same structure and constants).
+
+The owner of a zone is the device whose `d/config` `015e` record for that zone has role bit
+3. The device stores the role as attribute `6340|slot` and the zone id as `6300|slot`
+(`config_doc_tlv_cb`, V 0x1f9a4). A plain member has role `0x05` (bits 0 and 2). The zone
+documents name no separate measuring device: role bit 3 selects the device that measures and
+controls, and `6040` only names where the others read the measure.
+
+Zone measure:
+
+- Only the owner feeds its own temperature `012d` to `4060|zone` (`zone_child_config_scan`
+  V 0x2920c, T 0x28664; translator V 0x29284, T 0x286dc) and runs the zone controller that
+  writes `40a0|zone` (`zone_membership_scan` V 0x2b52c, `zone_heat_demand_report` V 0x2b69c).
+- Only the owner uses the home plane for the zone: `PUT h/<home>/z/N/act` (V 0x28580,
+  T 0x279e0), `GET h/<home>/z/N/s` every 1200 s (V 0x118e4), `PUT` and `DELETE
+  .../overlay` (V 0x11d1c) and `.../ow` (V 0x11bb8).
+- Every device, owner or member, sends `CON PUT z/p?lid=N` with `4060`, `40a0` and `0135`
+  and a Max-Age of 1800 s (encoder V 0x2ecc8) to each `8400` URI and to config URI 0x1d7.
+  This path has no role test. It sends after a change of its cached zone value of more than
+  0.10 C on `4060` or more than 10 points on `40a0` (0 and 100 always pass), or of more than
+  5.0 % on its own `0135` (V 0x2ed40). A member sends the copies of `4060` and `40a0` that it
+  took from the owner, with its own `0135`.
+- The receiver of `PUT z/p?lid=N` writes `4060|zone` and `40a0|zone` and ignores `0135`
+  (V 0x2eabc with callback 0x2e78c, T 0x2d3ec). It answers `2.05` with `62a0`.
+- A non-owner sends `GET z/s?lid=N` to `63a0` and `GET z/p?lid=N` to `6040` after a config
+  load and every 10 minutes until it gets an answer. A device with role bit 1 and no bit 3
+  observes `6040` (V 0x29d28, T 0x28df4).
+- A member with role bit 2 and no bit 3 runs a 1800 s watchdog (V 0x2ea74). Each `PUT z/p`
+  it receives and each answer to its `GET z/s` restarts it. At expiry `6400|zone` = 0: the
+  member reports `0182` = 1 on `d/<serial>/fallback`, feeds its own `012d` to the zone and
+  runs its own controller (V 0x30ad8, T 0x31d0c). Its `z/p` then carries its own values.
+- The wall thermostat runs the same code: as owner it uses its own `012d`, as member the
+  `4060` of the last `z/p` it took, and its own `012d` in fallback.
+
+So the zone temperature and demand come from the owner. A member `z/p` repeats them with a
+lag of up to one deadband step. Two different temperatures for one zone mean two devices
+that feed `4060|zone`: the owner and a member in fallback, two members in fallback, or two
+devices with role bit 3 (inferred).
+
+freedo takes `4060` and `40a0` of a zone from its owner only: the device that the
+installation elects (a `015e` record that a device published never overrides it), else the
+reporter of a published `015e` record, else the measuring device. A heating zone that a
+device owns always has an elected device: the declared reporter, else the declared measuring
+device, else a wireless sensor member, else the wall thermostat member, else the first member.
+That device alone gets role bit 3 in its `015e` record (`0x0d`, and `0x0b` for a wall
+thermostat that is member and heat source of the zone), and the zone document names it in
+`63a0` and `6040`. See "Who gives role bit 3". A zone that the coordinator owns and a hot-water zone
+keep their own rule. freedo reads the measure from `PUT z/p?lid=N`, `PUT h/<home>/z/N/act` and the relayed
+`2.05`. A tag of another member fills in only while the owner has sent none for the offline
+limit of a device (`offline_after_sec`, 1 hour by default). A zone with no resolvable owner
+takes every sender. `4160` and `0135` keep their sources. freedo logs a warning when a member
+that does not own its zone reports `0182` = 1, because that member then feeds its own
+temperature to the zone. In a zone that the coordinator owns, every device is a member.
+
+Zone state pushes:
+
+- A device applies every `PUT z/s` body from any peer, tag by tag, with no version and no
+  source test, and answers `2.04` (`zone_state_put_handler` V 0x1150c, callback 0x121c0).
+  The end of the body writes attribute 0x19f with the peer address and commits
+  (`app_node_apply_write` V 0x11fc0).
+- A commit sets a pending mask (V 0x28500). The owner has one bit per `8000` URI (16 slots)
+  and bit 16 for config URI 0x1d6. A member has bit 0 for the owner URI `63a0` and bit 16.
+  The bit of the peer that sent the block is cleared (V 0x28470). The handler stores the peer
+  address in attribute 0x19f, and 16 zero bytes when the UDP source port is 4005. A block from
+  the owner makes a member send nothing back. A coordinator `PUT z/s?id=N` comes from port
+  4005, so it clears no bit: the member then pushes the new block to `63a0` and after it to
+  config URI 0x1d6, the `z/extui` tag `01d4` string (V 0x2e610, used only when longer than
+  `coap://`). With a device owner, the push goes to the owner and freedo sees it as a relay.
+  When the coordinator owns the zone, each member pushes back to it after each write.
+- 5 s after the commit the device starts a pass. It encodes the body once per pass, then sends
+  `CON PUT z/s?lid=N` to each pending endpoint in turn. Each request blocks the protothread
+  until its answer or the CoAP give-up (V 0x28824, `coap_obs_client_fsm_ext` V 0x22dd8).
+- CoAP retransmission (V 0x239f4, T 0x2224c): the first timeout is 1281 + rand % 640 ticks,
+  doubled each time, 4 retransmissions with the same MID and bytes. With a tick of 1/128 s
+  (inferred from the other timers of the image) the first timeout is 10 to 15 s, the last copy
+  leaves 150 to 225 s after the first, and the give-up comes 310 to 465 s after it.
+- Only a `2.xx` or a `4.04` clears the bit of an endpoint (V 0x11c7c). While a bit stays set,
+  the device sends again to the pending endpoints every 8 minutes, with the block it holds then.
+  A new commit resets that count.
+- So a report of an older block can arrive after a newer write in three ways: a retransmission
+  of an old MID (up to 225 s late), a new MID with the old body when an earlier endpoint
+  blocked the pass (up to 465 s), and a device that never took the newer block and sends its
+  old block again every 8 minutes. A device that receives the older block applies it.
+- A wheel change commits when the display session ends (attribute 0x3ed = 0). Only the owner
+  sends `PUT h/<home>/z/N/overlay` for it (`DELETE` when `6240` returns to 0), and its `z/s`
+  push follows 5 s later. A non-owner never sends the overlay PUT: its change travels as
+  `PUT z/s?lid=N` to `63a0`. The same body and CoAP shape leave a wheel commit and a remote
+  commit. The device tells them apart only by the query key: `id=` applies each tag at once,
+  `lid=` queues the writes and applies them as a local change (V 0x28580, T 0x279e0). So the
+  owner treats a `lid=` push that changes `6240`, `6260` or `6280` as a local change and sends
+  the overlay PUT or DELETE for it. That includes a stale push: it reverts the owner and
+  freedo sees a device overlay or an overlay end.
+- A member gets a new block only from the owner push, or from the answer to its `GET z/s`.
+- A new MID can carry an old body. An owner pass encodes the body once, so each endpoint after
+  a blocked one gets the old body. A member sends to `63a0` first, so its push to `63a0` holds
+  its record of that moment: an old body there means the member did not take the newer block
+  yet. Its pass toward config URI 0x1d6 can still send an old body.
+
+Stale reports:
+
+- freedo keeps per zone member M the block `held(M)`: the body of the last `PUT z/s` that M
+  answered (a coordinator `id=` write, or a `lid=` push that freedo relayed to M), or the body
+  of the last `z/s` report of M, whichever is later. A relayed push or a relayed answer to a
+  `GET z/s` counts when the Enhanced ACK of M closes the hop, or when its CoAP `2.04` arrives:
+  the Enhanced ACK leaves a few milliseconds after the frame, before any CoAP answer. The zone
+  keeps the last change of the heating block (`6240`, `6260`, `6280`) and the blocks that
+  change and the earlier ones replaced less than 8 minutes ago. A delivered write, a device
+  overlay and an overlay end are changes of this kind.
+- A `PUT z/s?lid=N` report of a block that a write replaced inside 8 minutes is stale when
+  its sender is the zone owner, or when the sender is a member that does not hold the newest
+  written block. The window is longer than the 465 s of the longest path above.
+- A member that holds the newest block and then reports a replaced block changed the zone
+  itself. freedo relays the report and takes it as it takes any other change.
+- A stale report of a member is not cached, not relayed and not fanned out. freedo answers
+  `2.04` and queues the newest block to the member as a normal coordinator `z/s` write, so
+  the device that holds the old block takes the new one. A write of the zone block that
+  already waits for the member replaces that rewrite, and `NoAutoQueue` queues none. A device
+  overlay or an overlay end of the zone drops a queued or sent rewrite of this kind and
+  restates the overlay.
+- A stale report of the zone owner is not cached, but it is relayed and freedo queues no
+  rewrite: the owner pass can send an old body after the owner took the new block, and the
+  owner wheel has its overlay PUT. A zone with no resolvable owner follows the same rule. In a
+  zone that the coordinator owns, every device is a member: the measuring device sends no
+  overlay PUT.
+- After a device overlay, a member that took an older block and pushes it, for example a
+  rewrite that it took just before, is stale until it confirms the overlay block. The push does
+  not reach the owner, which would take it as a local change over its overlay.
+- A retransmission (same source and MID) keeps the verdict of its first copy for 5 minutes.
+- After a restart the records are empty, so freedo relays and takes every report as before.
+- The `2.04` for a stale report that names a peer comes from the coordinator and not from the
+  peer. That answer is not confirmed on air.
+
+Known gaps of the rule:
+
+- The `2.04` of a member is lost: until a later copy of the write is answered, a wheel change
+  back to the old block counts as stale.
+- Every earlier copy of an old MID is lost and a late copy arrives after the member confirmed
+  the newest block: freedo takes the old block as a change.
+- For a `lid=` push the record changes a short time after the `2.04` (inferred). A report of
+  the old block inside that window comes from a member that freedo holds at the newest block:
+  freedo takes it as a change.
+- A change that the device makes alone (the `62a0` default block, a timer) counts as a local
+  change.
+
+Sync icon:
+
+- The protothread writes attribute 0x17c: 0 when a push pass starts, 1 when no pending bit is
+  left, 2 when a pending `z/s` push stays undelivered for 9 to 10 minutes (V 0x28824, T 0x27c7c).
+  The value 0 changes no display flag, so only a pass with every endpoint answered clears it.
+- A 60 s timer (V 0x28e18) adds one to a counter of each push slot with a pending bit. The
+  tenth tick writes 2 (V 0x28df8), so the icon lights 9 to 10 minutes after the push. Each
+  eighth tick sets the flag that starts a new push pass of the slot (set at V 0x28e0a, read at
+  V 0x288ec). No other code of the valve writes 2 to 0x17c.
+- Open: on one plant a valve showed the icon 1 to 2 s after a turn of its wheel (observed, not
+  measured). That does not come from 0x17c. Which display state draws it is not traced.
+- Wall thermostat: 0x17c = 2 sets bit 4 of the status byte 0x200061a4 and 1 clears it
+  (`coap_hvac_attr_write` T 0x25808). At the next display wake that gives status code 9
+  (T 0x25068, 0x23c98), and `hvac_ui_state_machine` (T 0x2493c) draws the bitmap at 0x5b862:
+  a circle of two arrows.
+- Valve: 0x17c = 2 sets display flag +0x6d and 1 clears it (`ui_gva_attr_write_handler`
+  V 0x25e70). Display state 6 (V 0x26b9a) runs a one-LED animation while the flag is set. That
+  this animation is what the manual calls the sync icon is inferred. Display state 4
+  (V 0x26e02) is another waiting animation, shown while the valve holds no valid zone state.
+- The icon of a member therefore means that the owner URI `63a0` did not answer its `z/s`
+  push with `2.xx` or `4.04` for 10 minutes. On an owner, one `8000` URI is enough. When the
+  coordinator owns the zone, `63a0` names the coordinator.
+
+freedo gives each device its own endpoints, as the commercial bridge does (see the capture below).
+After a start it reads `z/extui?lid=pzh` once from each declared valve and wall thermostat, one read
+each 30 s, and once more after each session request of the device (`auth/token`, `auth/key`). The
+device holds the endpoints in its RAM backend (tags `01d6` to `01d9`, static analysis). That a
+restart loses them is an inference. A `2.05` answer that holds other endpoints than
+`[aaaa::<coordinator IID>]/z/s` and `/z/p`, or none, gets the write of these two. So does `4.06`:
+a valve paired again answers it until its first write, and pushes `z/s` to its old owner meanwhile.
+Any other answer gets no write, and the next start reads again. A read with no answer goes out again
+after 10 minutes, up to 4 reads in a run. The write is daemon traffic: it does not take the
+pace of a user command. A read of `z/extui` through the API queues no write. freedo answers `2.04`
+to a push that names its own address.
+
+The read ran on the plant of the owner on 2026-12-03, with freedo as the coordinator after a day
+under the commercial bridge. Each of the 9 devices answered `2.05` with 134 bytes, the whole
+response buffer: `01d4` with `[aaaa::<coordinator IID>]/z/s`, `01d5` with
+`[aaaa::<coordinator IID>]/z/p`, 30 bytes each, then 68 zero bytes. The commercial bridge has the
+address of the coordinator, so each device held the endpoints of freedo and no write followed. The
+write after a read did not run on a plant yet.
+
+Open: the meaning of `62a0` in the `z/p` answer.
+
+Capture of 2026-12-03, on the plant of the owner with the commercial bridge and the cloud, in
+receive only. The plant has 6 heating zones: two with two valves, one with the wall thermostat and
+a valve, three with one valve. The app API set and ended overlays, switched the home to away and
+back, and changed the measuring device of a zone. The capture shows:
+
+- The cloud writes `PUT z/s?id=N` (UDP 4005 to 5683) to one device of the zone: the device with
+  the duty `ZONE_LEADER` in the app API. The write leaves the bridge 0.4 to 2.5 s after the API
+  call (9 writes) and the device answers `2.04`.
+- The owner then sends `CON PUT z/s?lid=N` (UDP 5683 to 5683) to each other member in turn, and
+  to the bridge. A valve sent the first push 9 s after its `2.04` (2 writes), the wall thermostat
+  19 s (1 write). In a zone with two valves the owner sent three pushes: to the wall thermostat,
+  to the other valve and to the bridge. It sent none to its own address, although the zone
+  document of the cloud holds it: the `8000` list names the wall thermostat and both valves,
+  the `8400` list both valves, and `63a0` and `6040` the leader. The document is the same for
+  each member (one ETag).
+- The bridge forwards each push in a CSL window of its target, and the answer back to the sender.
+  Each member answers `2.04`. A member that took the block from the owner sends no push to the
+  owner. It sends one to the bridge.
+- The bridge answers `2.04` to a push that names its own address, a median of 0.9 s after the
+  frame (35 `z/s` and 297 `z/p` pushes). Tags `01d4` and `01d5` of `z/extui?lid=pzh` hold
+  `[aaaa::<bridge IID>]/z/s` and `[aaaa::<bridge IID>]/z/p`: these are the config URIs 0x1d6 and
+  0x1d7. After a start the bridge sent `GET z/extui?lid=pzh` to each of the 9 devices, and a `PUT`
+  with the two URIs to 4 of them in the first 3 minutes (capture of 2026-12-02).
+- `z/p`: the owner pushes to each member and to the bridge. A member answers `2.05` with `62a0`
+  in the CSL window of the forwarded frame, a median of 0.04 s after it (104 answers of 3
+  valves). A member also sends the copy that it holds to the bridge.
+- A device sends a new `z/p` after a step of more than 0.10 C (smallest step 0.11 C, 77 pushes),
+  after a step of more than 10 points of demand (smallest step 11, 14 pushes), at a change to or
+  from 0 or 100, and after a step of 5.1 % of its humidity (1 push). It repeats the push after
+  600 s with no change (7 pushes after 596 to 601 s, owners and members). The repeat is not in
+  the static analysis. It restarts the 1800 s watchdog of a member three times in each period.
+- CoAP retransmission: 60 of 67 second copies of a `CON` request of a device left 8.0 to 15.4 s
+  after the first copy, and the next gap was twice as long (median of 12 requests). The static
+  range is 10.0 to 15.0 s, so the tick is 1/128 s.
+- A stale push reverts an owner. After the change of the measuring device the old owner still
+  sent a `z/s?lid=N` push again. The new owner took it as a local change and sent `DELETE
+  h/<home>/z/N/overlay`, which the cloud answered `4.04`.
+
+### Zone measure delivery
+
+When the coordinator owns a zone, it pushes the measure to each member as `CON PUT z/p?lid=N`
+with an empty token and expects a `2.05` answer. The rules below follow from the member firmware
+(static analysis of the valve image V and the thermostat image T, no run on the target) and from
+the log of a plant with 9 members.
+
+Firmware facts:
+
+- The handler of `PUT z/p` is the same code on a valve and on the thermostat (V 0x2eabc,
+  T 0x2d3ec). It answers `2.05` with `62a0` in the CoAP answer to the request, so the answer
+  is piggybacked. A member that holds the report gate byte at 1 answers `5.03` with no payload.
+  `4.00` is for an unknown `lid`.
+- The gate byte is 1 from a `2.05` of `d/config` until each zone document that the device
+  wants is read. It has no timer. A change of the served flow limit changes the `d/config` ETag
+  and starts such a period. The plant log shows `5.03` answers to zone measures for up to 70
+  minutes after a re-read of `d/config`.
+- A valve acks the push at MAC level at once and can answer the `2.05` seconds to minutes
+  later, under the MID of an earlier attempt. The plant log shows 78 late answers for the
+  thermostat, with a lag of 1 to 261 s, and median lags of 75 s and 249 s for two valves.
+  Where the late answer waits in the firmware is not read. With a device as owner on the
+  commercial bridge, the same kind of member answers 0.04 s after the forwarded push (median of
+  104 answers, capture of 2026-12-03). So the late answer is not a property of the member alone.
+
+Rules of the coordinator:
+
+- A push attempt whose CSL transmit got a valid MAC ACK and no CoAP answer in the follow window
+  ends the round for that node. The next round carries the new value. The outcome is
+  `acked-no-answer` in the downlink history. A missing or invalid Enhanced ACK keeps the
+  retries of the queue: the member may not have the frame.
+- A `2.05` ACK with an empty token and the MID of one of the last 8 pushes to the node within 5
+  minutes counts as delivered for that push, also when a newer push to the same zone exists. A
+  delivered measure updates no state, so the late answer changes the counters and the history
+  only. The answer closes no other write. A push that counted as dropped counts as delivered
+  after such an answer, so one push never counts twice.
+- A round that ended on the MAC ACK alone counts in `downlink.measure.ackedNoAnswer` and not in
+  `downlink.dropped`. A `5.xx` answer other than `5.03` makes the coordinator stamp the push with
+  a new MID and track it. The coordinator logs one line when a member acks 10 rounds in a row with
+  no answer, and one line when it answers again.
+- A `5.03` answer ends the round for that node, with no retry and no new MID: a retry meets the
+  same gate. The next round sends a new push.
+- The member watchdog is 1800 s and the firmware owner pushes on a change of more than 0.10 C on
+  `4060` or more than 10 points on `40a0`, with 0 and 100 always passing (V 0x2ed40). The zone
+  option `measure_push` set to `change` uses the same thresholds, with a push at least every 5
+  minutes. It is experimental. A device owner on the commercial bridge pushes at each such change
+  and repeats the push after 600 s with no change (capture of 2026-12-03). A comment in the zone
+  owner code reports a member that went back to its own sensor between pushes 3 to 5 minutes
+  apart: that case is open.
+
+### Who gives role bit 3
+
+These facts come from static analysis of the valve image (V), the wall thermostat image (T)
+and the bridge image (B), and from captures of the commercial bridge. Bit 3 as `ZONE_LEADER`
+is inferred.
+
+- The tado cloud decides. It builds each `d/config` document with its `015e` records. The
+  bridge only forwards: B holds no code for `6340`, `6300`, `6020` or `17d`, and no notion of a
+  zone owner. The documents, and the answer to each device `GET d/<serial>/config`, arrive
+  complete from the cloud.
+- The device firmware does not elect itself and has no takeover. The role byte `6340|slot` has
+  two writers. The `015e` callback of `d/config` copies the role as received, with no test
+  (V 0x1fb06, T 0x1e44a). The default builder writes slot 0 = zone 1, role `0x0d`. It runs on a
+  device that has no table, not on a member that lost its owner. `zone_primary_select`
+  (V 0x30b88, T 0x31dbc) is not an election: it picks the slot with kind 1 and
+  `(role & 0xc) == 4`. The 1800 s watchdog of a valve changes `0182`, not the role.
+- Bit 3 is the cloud duty `ZONE_LEADER` (inferred), which is the "Measuring Device" of the app.
+  The cloud API describes it as the temperature measuring device of the zone. A heating zone
+  has one. The user can change it in the app or with `PUT /homes/{homeId}/zones/{zoneId}/measuringDevice`.
+  The tado help article recommends the wall thermostat as measuring device when a room has a
+  thermostat and a radiator valve. In the capture of 2026-12-03 the device with the duty
+  `ZONE_LEADER` is the measuring device of the app API and the sender of `h/<home>/z/N/act`
+  in each of the 6 heating zones. In zone 8, where the capture has the documents, it holds
+  `015e` role `0d` and the other valve `05`.
+- Captured cloud behavior: a lone valve gets `0d` (zones 2, 3, 10, 15, 16, 17). A thermostat
+  with a valve in zone 1 holds `0b01`. A valve that moves into a room that has a device gets
+  `0505` and the valve that was there first keeps `0d05`, within seconds of the move. The
+  hot-water zone holds `0d00` on the thermostat. The wireless sensor `0d0b` comes from a third
+  party coordinator, not from the cloud.
+- A change of the measuring device in the app API, in a zone with two valves (capture of
+  2026-12-03): the cloud sent `PUT d/config` with the whole new document to both valves, 1.1 s
+  and 6.7 s after the API call. The new leader got `015e` = `0d08` and the old one `0508`. Each
+  valve answered `2.04`, read `GET d/<serial>/config` with the ETag `ff..ff`, got `2.05`, and
+  read `h/<home>/z/8/config` again. While it read, a valve answered `5.03` to a `z/s` and to a
+  `z/p` push. The new leader reported `0182` = 0 on `d/<serial>/fallback`, read
+  `h/<home>/z/8/s`, and fed its own temperature to the zone 91 s after the API call. The
+  change back ran the same way, and the valve that lost the role then sent `GET z/p?lid=8`.
+- Not captured: the removal of a leader, and the cloud default when a thermostat or a sensor
+  joins a room that has a valve.
+- The firmware needs one holder of bit 3 in each heating zone and does not check which device
+  it is.
+
+The rule that freedo uses in a heating zone that a device owns:
+
+1. The declared reporter.
+2. The declared `measuring_device`.
+3. A wireless sensor member (a sensor without bit 3 gives the zone nothing).
+4. The wall thermostat member.
+5. The first member. Members keep the order in which they entered the room, as the cloud keeps
+   the device that was in the room first.
+
+Steps 3 and 4 are an inference from the tado recommendation and the captured plant. A lone
+member is the elected device whatever its kind. freedo gives the same device bit 3, `63a0` and
+`6040`. The election is computed from the installation. When the elected device leaves its
+zone, by a member change or a device removal, the next reload elects again and writes the new
+`015e` records: the firmware does not take over.
+
+### Bridge as a tunnel
+
+These facts come from static analysis of the bridge image (B), the valve image (V) and the wall
+thermostat image (T). The capture of 2026-12-03 shows the hop to a sleeping target: the bridge
+sends the forwarded frame after a wake-up train, in a CSL window of the target. The forwarded
+copy left a median of 0.6 s after the frame of the sender for `z/p` (86 frames) and 1.0 s for
+`z/s` (29 frames), with the same MID, token and body.
+
+- The bridge is a UDP tunnel on port 4005 (`relay_udp4005_open` B 0x247d4). `udp4005_rx_cb`
+  (B 0x31458) does not parse a datagram: it sends the source address, the source port and the
+  payload to the cloud. `wss_relay_event_cb` (B 0x2482c) takes the destination, the port and the
+  payload from the cloud and sends the payload unchanged from port 4005, one datagram for each
+  cloud message. It keeps no state, no MID, no timer and no retry. So each CoAP message that a
+  device receives from port 4005 is a cloud document: `PUT d/<serial>/config`, `PUT z/s?id=N`
+  and each answer to a device `GET`.
+- The relay between two devices is IPv6 forwarding (`uip_process` B 0x2c6d8), not a CoAP proxy.
+  It takes the hop limit minus 1 and sends. MID, token, path, query, options and payload are
+  not read. A hop limit of 1 or less gives ICMPv6 type 3 code 0 to the sender (B 0x2c94e). A
+  datagram over 1280 bytes gives ICMPv6 type 2 with MTU 1280 (B 0x2c93a). The bridge sends no
+  CoAP answer for the target: the sender gets the MAC ACK, and the answer of the target comes
+  back on the same path (inferred).
+- The bridge answers `2.04` in every case to a `PUT z/s` or `PUT z/p` addressed to itself
+  (B 0x42b08, 0x42bc4). It gives its URIs to a device with `PUT z/extui`: `01d4` is
+  `[bridge]/z/s` and `01d5` is `[bridge]/z/p`.
+- The bridge holds no device ETag and no re-read logic. It builds no request on a device
+  `d/config`. It holds no zone, role or owner table: the cloud elects the device with bit 3.
+- Any `PUT d/config` to a device, with or without payload, means "read the document again"
+  for every device kind. The handler sets a one-byte flag, writes `ff..ff` to `015a` and
+  answers `2.04`, or `2.31` with a Block1 echo when more blocks follow (valve
+  `config_block1_upload_handle` V 0x1f8ec, thermostat T 0x1e230, bridge B 0x3528c). A second
+  `PUT` before the `GET` changes nothing. The cloud decides when to send it. After a change of
+  the measuring device it sent the `PUT` with the whole document to each device of the zone, 1
+  to 7 s after the API call (capture of 2026-12-03). Its rate limit is not known.
+- A `4.xx` or `5.xx` answer of a device goes to the cloud, or to the other device, unread. The
+  bridge does not retry, drop, trigger or report. Its own `PUT z/s?lid=N` treats a `4.02` as
+  a `2.04`.
+- A device `PUT d/<serial>/fallback` (tag `0182`) goes to port 4005 and the cloud receives it
+  unread. The bridge has no code for `0182`, `0181`, `6400`, `63a0`, `6040` or `6340`.
+
+So the election, the re-read triggers and the reaction to `0182` are cloud decisions. freedo
+holds the cloud role and takes them over. It pushes each changed `d/config` document at once:
+a wall thermostat or a wireless sensor, which takes a document only on its own `GET`, gets
+the re-read trigger, and a valve gets the `d/config` write. A valve with no known logical id
+cannot take the write, so it gets the re-read trigger too. A `4.00` or `4.02` answer to a
+write that arms or ends an overlay timer makes freedo close that timer and queue the re-read
+trigger.
+
+### Zone with no device that has role bit 3
+
+These facts come from static analysis of the valve image (V) and the wall thermostat nRF52
+image (T). No capture confirms them. A statement marked (inferred) comes from the code
+structure and not from a traced path.
+
+Answers of `PUT z/s` and `GET z/s`:
+
+- `PUT z/s` answers `4.02` in two cases only (`zone_state_put_handler` V 0x1150c, T 0x11284).
+  The query is bad: no `id` and no `lid` key, a value longer than 3 characters, or a value
+  that is not decimal (`lid` also takes `pzh` and `pzw`). Or the zone id is not known. T
+  searches the id in the first `cfg 0x17d` entries of its table. V needs `cfg 0x17d` not 0
+  and the id equal to its active zone id.
+- The handler reads no role bit, no zone kind and no option other than Block1. A TLV parse
+  error sets 0x82, but the handler then overwrites it with `2.04` or `2.31`. It answers `5.03`
+  when the report gate byte is 1.
+- `4.00` comes from `GET z/s` (T 0x113b4) and from `PUT z/p` (V 0x2eabc, T 0x2d3ec), for the
+  same two failures. The `z/cpe` handler is not traced.
+- Each `015e` record n of `d/config` writes `6300|n` (zone id), `6340|n` (role) and map[n]
+  (zone id). The callback does not test the role (V 0x1f9a4, T 0x1e432).
+- The device takes the table of `d/config` when `015c` is not 0, the record count is not 0 and
+  one record has a zone id other than 0. It then writes `cfg 0x17d` = record count. If not,
+  it calls the default builder (`config_report_response_handle` T 0x1e4b4). The default
+  builder writes slot 0 = zone 1, role `0x0d`, kind 1, `cfg 0x17d` = 1. A thermostat with
+  hot water gets role `0x02` for slot 0 and slot 1 = zone 0, role 4, kind 2 (T 0xad28,
+  V 0x1fe2c). It also runs at boot when `015c` is absent and at factory reset.
+- So a zone that has a `015e` record on a device never makes that device answer `4.02`,
+  whatever the role bit. A device answers `4.02` when its table holds no such zone: an older
+  document, or the default table.
+
+Pending mask by role (`coap_report_subscription_state_update` V 0x28500):
+
+| Role | Pending mask |
+| --- | --- |
+| bit 3 | `0x1ffff`: the 16 `8000` URIs and bit 16 |
+| bit 0, no bit 3 | `0x10001`: bit 0 is `63a0`, bit 16 is config URI 0x1d6 (the `z/extui` tag `01d4`) |
+| no bit 0 | 0 |
+
+A valve with role `0x05` and a thermostat with role `0x03` push to `63a0` and to the `z/extui`
+URI only. Only `2.xx` or `4.04` clears a pending bit (V 0x11c7c: `0x84` clears, any other
+code with bit 7 keeps the bit). After 10 minutes attribute `0x17c` = 2 lights the sync icon
+(V 0x28824). So a `4.02` from the receiver keeps the icon on the device that pushed. When
+`63a0` names a device with no role bit 3, that device pushes to its own address. The push
+loop has no test for the own address. Whether that request gets an answer is not traced.
+
+A heating zone with no role bit 3 is not valid for the firmware:
+
+- Only a slot with kind 1 and role bit 3 feeds the own sensor `012d` to `4060|zone`
+  (`zone_child_config_scan` T 0x28664, V 0x2920c). With no bit 3, no device measures the zone.
+- A valve with role bit 2 and no bit 3 starts the 1800 s watchdog (`zone_binding_rebuild`
+  V 0x282f4). Only a `PUT z/p` for its zone (V 0x2eabc) or an answer to its `GET z/s`
+  restarts it. A `z/p` push needs a change of the cached zone value (V 0x2ed40).
+- With no measuring device the values do not change and the pushes stop (inferred). Each valve
+  then reaches the expiry, reports `0182` = 1, feeds its own sensor and runs its own
+  controller. Its `z/p` brings the other members back, then the cycle repeats.
+- A thermostat with role bit 1 and no bit 3 (`0x03`, `0x02`) gets an observe slot on `6040`
+  (`coap_observe_config_load` T 0x28d24) and a fallback record, `(role & 0x0a) == 2`
+  (`fallback_manager_process` T 0x31954). If `6040` names a device with no fresh measure, or
+  the thermostat itself, the slot gets no notification (inferred).
+- Every captured heating zone has one device with role bit 3: `0d0a` for a reporter valve,
+  `0b01` for the wall thermostat that is the heat source of its own zone, `0d0b` for a
+  wireless sensor. The firmware default is `0x0d`. The only mode with no device that has bit 3
+  and still works is the coordinator as owner.
+- A wall thermostat that is member and heat source of the zone has role `0x0b` when it is the
+  device that `63a0` names, as captured. It has `0x03` when another member holds bit 3.
+
+Fallback of the wall thermostat after a `d/config` reload:
+
+- `0182` on the thermostat is the mode byte of the fallback manager. `zone_demand_apply`
+  (T 0x316cc) runs at each write of `6400|z`. A value 0 sets the zone bit in `0181`. At the
+  first bit, `zone_mode_validate` (T 0x31498) gives mode 1 (hold) when each record holds a
+  valid `4060` and `40a0`, else mode 3 (frost).
+- The observe module writes `6400|slot` (T 0x28bb0). `coap_observe_config_load` resets all
+  slots after a reload. Each zone then stays in fallback until its first notification from
+  `6040`. With no elected device, or an elected device with no fresh measure, that
+  notification does not come (inferred). The `4.02` path never writes `6400`.
+
+Tag `0182` on `PUT d/<serial>/fallback` of a valve:
+
+- `coap_zone_ctrl_attr_write` (V 0x30ad8) writes it at each write of `6400|zone`. `6400` = 0
+  gives `0182` = 1 and `0181` = `1 << zone`. `6400` = 1 gives `0182` = 0 and `0181` = 0.
+- Mode 1: the watchdog expired and the valve runs the zone on its own `012d`. Mode 0: the
+  valve follows the zone values again. A valve that reports mode 0 after 30 minutes with no
+  `z/p` from a peer reports the end of a fallback, not a fault of the zone.
+
 ### Delta reports
 
 Every report resource (`hvac/mon`, `d/*/sen`, `d/*/act`) sends only the
 attributes that changed. Frame-length deltas prove it. The emulator must not
 assume full snapshots.
+
+The thermostat also sends a report group again when a stopwatch expires, with no change
+(static analysis of the nRF52 image: the report pump `FUN_0000e6dc` reloads 0x38400 ticks).
+At 128 Hz that is 30 minutes. A capture of 2026-12-03 shows the repeat: two `hvac/codes` reports
+with the same value 1788 s apart, so the tick is 1/128 s.
+That the stopwatch covers the `hvac/mon` group as well as `hvac/codes` is an inference.
+If both hold, two `hvac/mon` frames of a healthy plant are at most 30 minutes apart.
+Measured on the owner's plant in winter, with a continuous demand: 140 `hvac/mon` reports
+from 05:07, longest gap 17.5 minutes. There is no measurement for an idle plant: the repeat
+may not cover `hvac/mon`, and an idle boiler may send none for hours. The daemon sets
+`DataStale` only while a circuit demands heat, after 70 minutes without a changed value: two
+missed repeats and a margin.
 
 ### Flow limit
 
@@ -1180,12 +1911,29 @@ OpenTherm data id that the thermostat reads.
 Tag `0460` in `hvac/codes` carries the fault and diagnostic codes, one TLV each. The thermostat
 coprocessor builds attribute `0478` as `(OT5 low byte << 16) | 0xffff` when the boiler reports
 a fault and answers OT5, as `0xff00ffff` when it reports a fault without answering OT5, and as
-`0xffffffff` with no fault (STM32 0x0800b840). It builds attribute `0479` as `0xffff0000 | OT115`
+`0xffffffff` with no fault (STM32 0x0800b840). The STM32 keeps the high byte of OpenTherm id 5
+(service request, lockout reset, low water pressure, gas or flame fault, air pressure fault,
+water over temperature) to itself: no attribute holds it, so no report tells low water
+pressure. It builds attribute `0479` as `0xffff0000 | OT115`
 (0x0800b9f2). The radio side sends each attribute as tag `0460` and skips `0xffffffff` and
 `0x7fffffff` (nRF52 0x26ab8). The decode rule: high half `0xffff` is a diagnostic code in the low
 half, high half `0xff00` is a fault with an unknown code, any other value is a fault with the
 code in the high half. The value is a big-endian u32 of 1 to 4 bytes, because the TLV writer may
 drop leading zero bytes. A value of 0 or more than 4 bytes counts as a fault with an unknown code.
+
+What the wall thermostat sends on a boiler fault (static analysis of the STM32 and nRF52
+images, no capture):
+
+- The thermostat reports a fault only when the boiler sets bit 0 (fault) of the OpenTherm
+  id 0 slave status. The STM32 keeps that bit in its context (ctx+0x146) and no `hvac/mon`
+  tag carries it: only the flame bit leaves, as `0457`. A boiler that shows an error on its
+  own display and keeps bit 0 at 0 produces no report at all.
+- On a change of attributes `0478` to `047f` the radio side sends the `hvac/codes` group as
+  a CON PUT, with `015d` and one `0460` for each attribute that is not `0xffffffff`. It sends
+  the group again each time the 30 minute stopwatch expires.
+- A lost OpenTherm link freezes every `hvac` value, the fault bit included, at its last
+  reading: the transaction state machine gives up after 0x78 tries (`hvac_ot_txn_sm`
+  @0x0800bfdc) and changes nothing. A frozen plant sends the same values, or no report.
 
 ### Boiler energy
 
@@ -1226,9 +1974,9 @@ Member order changes the bytes, so the installation store must keep it.
 | 63e0 | `zone_cfg_state` | uint8 | the document always carries 1 |
 | 63a0 | `zone_owner_uri_s` | string | owner endpoint, the elected demand reporter |
 | 8000 | `zone_member_uri_s` | string | one entry per zone member |
-| 8400 | `zone_report_uri_p` | string | where a member reports its zone state |
+| 8400 | `zone_report_uri_p` | string | where each device sends `PUT z/p?lid=N`, the zone measure |
 | 8200 | `zone_cpe_uri` | string | where a valve takes the heat percent `4160` |
-| 6040 | `zone_measure_uri_p` | string | the measuring endpoint of the zone |
+| 6040 | `zone_measure_uri_p` | string | where a device reads the zone measure (`GET` or observe of `z/p`) |
 | 6060 | `zone_circuit` | uint8 | zone to circuit binding, `01` in the capture. Absent for a heating zone with no circuit |
 | 6080 | `zone_cfg_6080` | uint16 | controller gain Kp, 1000 by default |
 | 60a0 | `zone_cfg_60a0` | uint16 | controller gain Ki, 500 by default |
@@ -1238,8 +1986,9 @@ Member order changes the bytes, so the installation store must keep it.
 | 6380 | `zone_refresh_ivl_sec` | uint16 | 900 seconds, the open window report timer |
 
 A heating zone with no circuit gets a document without `6060` and without the heat source
-among the `8000` members. No device has run this document. The install check states that such
-a zone falls back to circuit 9, whose demand nobody publishes.
+among the `8000` members. Valves and a wireless sensor run this document on air. With `no_boiler`
+off, the install check states that such a zone falls back to circuit 9, whose demand nobody
+publishes.
 
 Every URI tag holds the ASCII form `coap://[<ipv6>]/z/<resource>` of one
 member endpoint. The 0x8xxx tags are indexed containers: one TLV per member,
@@ -1379,7 +2128,7 @@ marks a role that the capture shows but does not resolve.
 | 0265 | `valve_travel_0265` | uint16 | travel counter, paired with `0294` |
 | 0294 | `valve_travel_0294` | uint16 | travel counter, paired with `0265` |
 | 028d | `valve_travel_delta` | uint16 | `0265 - 0294` in every frame that carries it |
-| 0273 | `motor_load_mV` | uint16 | ADC reading under motor load in mV, raw*1875/1000 (@0x1d684). Two readings of 2149 or less set fault code 13 (@0x1d618) |
+| 0273 | `motor_load_mV` | uint16 | ADC reading under motor load in mV, raw*1875/1000 (@0x1d684). Two readings of 2149 or less set fault code 13 (@0x1d618). The captures show it 150 to 250 mV below `0162` |
 | 027c | `motor_run_min_mV` | uint16 | lowest averaged reading of the last motor run, same scale as `0273`. Reset to 0xffff after each report (@0xf0b0..0xf110) |
 | 0137 | `dial_clicks` | uint | detent clicks counted in the last user interface session, unsigned. Quadrature decoder on P0.25 and P0.26 (@0x2d224), counter at 0x254ac, reset after each report (@0x25038) |
 | 027a | `dial_pins` | uint | raw encoder pin state at report time: bit 0 = P0.25 low, bit 1 = P0.26 low. 0 at a detent |
@@ -1404,12 +2153,15 @@ second.
 | `0x04` | `FaultStoreWrite` | the attribute store refuses a write in the common attribute set path (@0xd902, @0xe116). No code clears the bit, so it stays until a reboot |
 | `0x08` | `FaultConfigWrite` | a write of a persistent configuration record fails 3 times, or the write of a default record fails (@0xcc94 and @0xccdc, @0xd694 and @0xd6dc). No code clears the bit |
 | `0x80` | `FaultNoConfigAnswer` | the valve got no answer to its own `d/config` GET for 90 min (timer 5400 s, cleared by any answer code in `config_report_response_handle`@0x1fb70), and from boot until the first answer |
-| `0xf800` | `FaultStateMask` | state code of the interface module, `(word >> 11) & 0x1f`. The module writes attribute `0fa3` = code `<< 3`, and an observer copies it into byte 1 (@0x108f8, @0x10700). Bits `0x0700` always read 0 |
+| `0xf800` | `FaultStateMask` | state code of the interface module, `(word >> 11) & 0x1f`. The valve motor writes attribute `0fa3` = code `<< 3`, and an observer copies it into byte 1 (@0x108f8, @0x10700). Bits `0x0700` always read 0. The OpenTherm interface module of the wall thermostat never writes `0fa3`: its driver descriptor (STM32 @0x0800ccc4) holds 0 at +0xc, so the state code of a thermostat stays 0 |
 | `0x100000` | `FaultStackLow` | the stack check finds 32 units or less of free stack (@0x2e2d8, @0x2cc2a). No code clears the bit |
 | `0x200000` | `FaultIgnored` | no code sets the bit. The `d/*/err` serializer clears it after a report that carries it (@0x20712, @0x1ee66) |
 
 Bits `0x02` and `0x80` describe the radio link. A missed hourly GET on a weak link sets
-`0x80` and the next `2.05` clears it. The daemon reports them as
+`0x80`, and every answer to the `d/config` GET clears it, a `2.03` as well as a `2.05`
+(`config_report_response_handle`@0x1e4b4 of the thermostat clears the bit and starts the
+timer again at its entry). No boiler value reaches the code that sets `0x80`: it can be on
+while the boiler runs. The daemon reports them as
 `commsWarnings` (`noNeighbour`, `noConfigAnswer`) in `/api/health` and
 `/api/nodes`, and keeps `fault` false for them. The flags `0x04`, `0x08` and `0x100000`
 are the faults `storeWrite`, `configWrite` and `stackLow`. The daemon ignores `0x200000`.
@@ -1464,7 +2216,9 @@ works, or it recovers with a new calibration, new batteries or a mount on a radi
 Only code 8 is measured on a plant. The other names come from the firmware analysis
 alone. Codes 6 and 7 also cover a motor driver that is not ready, which the names
 `calibrationPower` and `lowVoltage` do not say. Codes 12 and 15 have no resolved cause,
-so their names carry the number only.
+so their names carry the number only. Codes 5 and 13 come only from the low voltage under
+motor load, so the daemon also raises the low battery alert for them, and keeps it through the
+code 7 of each refused move after them.
 
 The wall thermostat sets the same bits `0x02`, `0x04`, `0x08`, `0x80` and `0x100000`
 from the same conditions. Its two interface module records (0x5bd78, 0x5bd9c) hold no
@@ -1760,8 +2514,6 @@ Open questions on tags:
 - `z/p?lid=N` carries `0135` with a value that differs from the `0135` of `d/<serial>/sen` for
   the same device (62.70 % constant over 594 s against 64.20 to 64.80 %). `4060` in the same
   payload matches `012d` exactly.
-- `0273` and `027c` stay 150 to 250 units below the battery voltage `0162` reports (in mV). The
-  data do not choose between a loaded supply voltage and a stroke time in milliseconds.
 - `0265` and `0294` pair with the valve travel. The data do not separate an absolute position
   from the length of the last movement.
 
@@ -1782,14 +2534,24 @@ The bootloader activates a pending image only with a version equal to or above t
 one. The device confirms the new image at the first `2.xx` answer to its
 `PUT d/<serial>/fw/state`. Nothing on the device checks that an image is for its hardware.
 
+A device can also ask for an image. The valve registers the receiver `d/fw/rq`. A payload that
+starts with tag `01db`, one length byte and a version as text (`215.1`) arms a request. The
+device keeps 9 characters. A payload of less than 4 bytes or a length above 10 gets `4.00`.
+Another first tag arms nothing. With the request armed, the device sends a confirmable
+`POST d/<serial>/fw/request?version=<text>` (`coap_fw_rq_build_msg`@0x20ec0, receiver handler
+@0x20e18, valve 215.1). The commercial bridge sends the order as `PUT d/fw/rq` to the device on
+port 5683, with the version as `major.minor` (bridge image, @0x424a4). The Block1 handler of
+`d/fw` does not read the armed request, so a transfer needs no order before it. freedo sends no
+order: it starts the transfer itself. The order and the request come from the firmware read
+only. No capture holds them.
+
 No transfer has run on air. The tests use synthetic data only.
 
 ### Wireless temperature sensor
 
-freedo does not support this device yet (issue #7). Its serial prefix is `SU`. The serial check
-in `tado/serial_learn.go` and `reSerial` in `tado/tlv.go` accept `VA` and `RU` only, and no
-device kind exists for it. This section records what the sensor does, so that a later change
-can serve it.
+Its serial prefix is `SU` (`KindSensor`, `"sensor"` in the API). `tado/serial_learn.go` and
+`reSerial` in `tado/tlv.go` accept `VA`, `RU` and `SU`. This section records what the sensor
+does on air.
 
 Sources. The sensor trace is a decoded and redacted recording of one sensor on a third-party
 coordinator (2026-11-17 and 18, attached to issue #7). Its identifiers are invented. The notes
@@ -1891,9 +2653,9 @@ Block2. A document with more than one block goes out in 64-byte blocks:
   `NUM` 0 every few seconds and never finished (2026-11-18, 09:27 to 09:29). Serving `NUM` as
   asked ended the loop.
 - The trace holds no 128-byte answer. SENSOR.md gives the reason for 64 bytes: each block then
-  fits one frame. Reported by SENSOR.md, not seen in the trace. freedo serves the size that the
-  request names (`requestedBlock2` in `tado/emu.go`), so a sensor read gets blocks of 128 bytes
-  over two frames. The effect on the sensor is untested.
+  fits one frame. Reported by SENSOR.md, not seen in the trace. freedo serves 64-byte blocks
+  (`SZX 2`, `NUM` counted in 64-byte blocks) to a sensor when it requests `SZX 3` (128), which
+  matches the 217-byte zone document on air (`0/1/64` to `3/0/64`).
 - The `2.03` of a conditional GET carries Block2 `0/0/64` in the trace. The sensor accepted it.
 
 Zone controller. The zone document names the sensor as owner and as measuring device. The sensor
@@ -1931,6 +2693,21 @@ Overlay. A setpoint set on the sensor is a device overlay, as for the wheel of a
   42. It carries `6160 6180 6020 61e0 6200 6240 62e0` with `6240`=0 and no `6440`. The sensor
   answered `2.04` after 1.1 s. The demand fell from 100 % to 36 % within 4 s and the echo came 6
   s after the write. This is the expiry write of [Setpoint write path](#setpoint-write-path).
+
+On-air checks on `SU02` against freedo (beyond the trace above):
+
+- Omitting `0149`, `015d` and `021a` returns those tags to their default on the device (in the
+  valve and thermostat firmware, each `d/config` `2.05` resets the config store before writing
+  the tags of its body). freedo's document also carries `02b2` (UTC offset), which the trace
+  document did not.
+- An empty `PUT d/config` re-read trigger is answered with `2.04`, and about 1 s later the sensor
+  fetches `GET d/<serial>/config` and `GET h/<home>/z/N/config` and applies an updated `0140`
+  calibration offset.
+- Offline weekly schedules work on the sensor: it fetches `GET h/<home>/z/N/sched` (`2.03` when
+  empty), accepts `POST d/<serial>/sched` (`2.05`; in the shared valve and thermostat firmware,
+  `PUT` answers `4.05`), and fetches the full `h/<home>/z/N/sched` (`2.05`) once configured.
+- `PUT h/<home>/z/N/overlay` is answered `2.05`, and `PUT z/s?id=N` (`2.04`) applies half-degree
+  setpoints (e.g. `11.5 °C`; the LED matrix rounds `.5` up on display while holding `11.5 °C`).
 
 ## Firmware bridge v2
 
@@ -1994,7 +2771,20 @@ Enhanced ACK phase.
   `0x1b`, which v2.8 never sends.
 - Anchor life. The commercial coordinator keeps a neighbour until 4 missed
   Enhanced ACKs. The bridge has no age limit and keeps the anchor until 4
-  misses in a row.
+  misses in a row. An ACK window of an anchored train that ends with a bad-CRC frame of length
+  byte 29, the length of an Enhanced ACK, is not a miss: the device builds the ACK in a fixed
+  layout, so it sampled the channel at the predicted instant and the frame arrived damaged. The
+  job still ends with `0x17`. A train with no anchor timing (a bootstrap job over an anchor that
+  has missed, or a new neighbour) covers a whole period and shows nothing about the anchor: the
+  miss counts.
+- Periodic broadcasts of other devices. A device that lost its coordinator broadcasts a Router
+  Solicitation every 3.000 s (52 bytes, about 10 ms on air, sent 0 to 4 ms after its tick by its own
+  listen). The period is a multiple of the CSL period, so the phase against a device that samples once
+  a second moves only with the clock drift. The solicitation then falls into the gap between the wake-up
+  train and the Data frame of the same sample, every third second for hours. Measured on an SX1276
+  board on 2026-12-17 with six such devices of a switched off commercial bridge (-49 to -63 dBm) and one
+  valve at -47 dBm. The bridge learns the period of each sender from its frames and takes the next
+  sample when a broadcast is due, at most two samples later.
 - Drift. The bridge measures none and follows the nominal period of 1 s. The commercial rule
   (two samples at least 60 periods apart, error above 480 us per period discarded) divides
   the error of samples that are stamped to 32 us. The bridge stamps a sample on the GDO0 edge
@@ -2053,6 +2843,71 @@ a long watch capture). It sends the echo to a synced device behind the short tra
 sends the echo with `CSLBootstrapAlways`: the bridge uses the anchor when it has one with no
 miss, else the train of one period. The echo does not end as "no target sample anchor".
 
+### Bad-CRC frame records
+
+A frame with a bad PHY CRC in the ACK window or the follow window of a queued job leaves no
+trace in the reply, except that the follow reply counts in `dropped` the bad frames of the
+follow window and the good frames that find no slot. With `CMD_BADFRAMES` (`0x12`, 1 byte, the
+level, echoed) on, the bridge keeps a record of the first 4 bad frames of each window, so a lost
+Enhanced ACK or a lost answer shows what arrived instead. The switch is off after boot and
+after `CMD_RESET`. The daemon sends it in `Configure`, before the airtime load, only with
+`--radio-diagnostics`. Level 2 gives the record of type `03` with the header of the frame, and
+level 1 the record of type `02` with 3 bytes. The daemon asks for level 2 first. A bridge from
+before level 2 answers `0xE3` to the byte 2, and the daemon asks again with 1. A bridge that
+predates the command answers `0xE0`, and the daemon runs without records.
+
+The bridge flushes a frame whose length byte is 0 or above 140 while it assembles it: it makes no
+record and no count. A length byte of 1 or 2 gives a type `02` head that the bridge pads with
+zero bytes, and a type `03` record with `n` of 1 or 2.
+The length byte is the one received, so a bit error can change it.
+
+A `CSLQUEUE` poll sends one record per reply, before the completion of its job. The reply starts
+with the type byte `02` at level 1 or `03` at level 2 (a completion is `00`, an inbound frame `01`):
+
+| bytes | field |
+|---|---|
+| 0 | type `02` or `03` |
+| 1-2 | job id, big endian |
+| 3 | window: 0 ACK window, 1 follow window |
+| 4 | length byte of the frame as received |
+| 5 | type `03` only: `n`, the number of head bytes, 0 to 23 |
+| next 3 (type `02`) or `n` (type `03`) | the bytes after the length byte |
+| next | RSSI register byte (`cc1101.rssiDBm` converts it) |
+| next | LQI, CRC bit clear |
+| next | FREQEST |
+
+The type `02` record is 11 bytes. The type `03` record is `9 + n` bytes. The head of a type `03`
+record is the first 23 bytes after the length byte, or the whole frame when it is shorter. 23
+bytes hold the longest 802.15.4 header (frame control 2, sequence number 1, 2 PAN IDs of 2 and 2
+extended addresses of 8). The firmware copies the bytes and does not read the frame control, so
+it works the same on a header that a bit error damaged. The host parses each type with its exact
+length and refuses any other record.
+
+The host reads the head as an IEEE 802.15.4-2015 header (section 7.2.1). The frame control picks the
+fields. The sequence number is absent when the version is 2 and bit 8 is set. The destination and
+source addresses are 2 bytes (mode 2), 8 bytes (mode 3) or absent (mode 0), and mode 1 is reserved.
+The PAN IDs follow table 7-2 for version 2 and the intra-PAN rule for versions 0 and 1. A data frame
+`79ec` has extended addresses and PAN ID compression, so it has no PAN ID:
+`FCF(2) seq(1) dst(8) src(8)`, 19 bytes. The Enhanced ACK `42ee` has the same layout. The frame
+control types 4 to 7 (reserved, multipurpose, fragment, extended) have another layout, and their
+addresses read as unknown. A secured frame (FCF bit 3) is encrypted from offset 16 (`tado.Frame`).
+The source of a Data frame starts at offset 11, so its last 3 bytes are encrypted. The host prints
+the 5 bytes from the frame and the 3 bytes that every node shares, as `Frame.SrcEUI` does, so a node
+has one `src` value. Any other address of a secured frame that reaches offset 16 reads as unknown.
+
+The daemon logs one line per record, with the node of the job. A type `03` record adds the sequence
+number and the addresses, in the spelling that the daemon prints at start (an EUI as the 16 hex
+digits of its air order, a short address as 4 hex digits), and the node when the address is the job
+target or the bridge, compared on all 8 bytes of the EUI:
+`csl ack node=<node>: dropped CRC-failed frame len=29 seq=17 src=<eui> src_node=<node> dst=<eui> dst_node=bridge rssi=-85.5 lqi=12 freqest=-13 head=42ee17`.
+The host prints the addresses as the head holds them. A field that the head cannot hold, because
+the frame control is reserved or of another type, the head is too short, or the address lies in the
+encrypted part, reads `?`. A bad header never removes the
+record. See [Operation](OPERATION.md#bad-crc-frames-in-the-log) for how to read it. A host that never
+sends the switch never gets a record, and a host at level 1 never gets the type `03`, so an older
+host reads the poll as before. The records exist for a queued job only. `CMD_CSLTX` keeps its
+reply layout.
+
 ### Channel access
 
 The bridge listens before it transmits only when the host turns the listen on (`CMD_LBT`, daemon
@@ -2083,6 +2938,14 @@ and not verified on a plant: [status and help wanted](https://github.com/CappyT/
 budget (36000 ms, or 100000 ms with `--lbt`) in the airtime load of `CMD_AIRTIME`: 126 bytes, the
 61 buckets and the budget as `uint32` big endian. The firmware refuses a transmission above the
 budget with `1D`, and has no budget after a reset. See [Airtime budget](OPERATION.md#airtime-budget).
+
+The commercial bridge is above the 1 % too. On the same plant of 9 devices, in receive only, it was
+on air 92 and 103 s an hour in two windows with no command from the app (34 and 25 minutes, capture
+of 2026-12-03): wake-up frames 82 and 93 s, Data frames 6 s, Enhanced ACKs 4 s. It sent about 660
+wake-up trains an hour. About 375 of them went to the wall thermostat, which sends a boiler report
+about each 10 s that the bridge answers. A train is 21 frames long (median). About 50 trains an hour
+are 1 s long, and they hold half of the wake-up frames. The bridge forwarded about 20 zone measures
+an hour.
 
 ### FREQEST and autotune
 
@@ -2158,6 +3021,138 @@ On air, the live measurement reads about -5 units against the passive bench valu
 2026-11-02, release 0.12.0-beta.1, on the plant of the owner, with a module whose passive bench value
 is FSCTRL0 0x34: `POST /api/radio/calibrate` logged `round 1: correction -5 on 20 frames of 9
 sources, FSCTRL0 0x34 -> 0x2f`, then `FSCTRL0 0x2f measured on 20 frames of 8 sources, stored`. The
-readings came from the CMD_RECV and AUTOACK paths while the daemon transmitted. The cause is not
-known. The live measurement is therefore accepted only inside `TuneAccept`: from 0x34 that reading
-leaves the register where it is.
+readings came from the CMD_RECV and AUTOACK paths while the daemon transmitted. The live
+measurement is therefore accepted only inside `TuneAccept`: from 0x34 that reading leaves the
+register where it is.
+
+The reading depends on the SPI traffic of the bridge itself. In receive only, on the same module
+at FSCTRL0 0x34, with the commercial coordinator on, the median of each kind of frame changed with
+the firmware build and not with the sender (captures of 2026-12-02 and 2026-12-03):
+
+| Firmware build | Device Data | Device ACK | Coordinator ACK |
+| --- | --- | --- | --- |
+| Release 0.12.0-beta.13 | -1 | +5 | +1 |
+| First bench build, a transfer for each byte of the FIFO read | 0 | 0 | 0 |
+| Second bench build, a transfer for each byte, default or strongest drive (12 captures) | -4 to -6 | -4 to -8 | -4 to -7 |
+| Second bench build, FIFO read in one transfer, weakest drive (4 captures between the ones above) | -1 | -1 to 0 | -1.5 to -1 |
+| Tree build with the quiet SPI lines (17 minutes) | 0 (591 frames) | -1 (541) | -1 (616) |
+
+The three builds of the first rows read the FIFO in the same way and differ in the timing of
+their SPI accesses. So the SPI accesses of the bridge around a frame move the reading by up to 6
+units, about 10 kHz. With the quiet SPI lines of "Weak frames and the RX FIFO read" every kind
+of frame reads 0 or -1. The -5 of the live measurement fits this effect. It is not measured
+again with the transmitter on: [issue 30](https://github.com/CappyT/freedo/issues/30).
+
+### Weak frames and the RX FIFO read
+
+A frame that fills the RX FIFO to its threshold makes the firmware read the FIFO over SPI while the
+rest of the frame is on air. The FIFO holds 64 bytes, so a frame above 61 bytes needs at least one
+read while it arrives. On a module on wires, the SPI clock of the ESP32 disturbs the receiver during
+that read, and a weak frame loses a bit. Two things keep the frame intact: the firmware keeps the
+SPI lines quiet, and the register set of the host loads a higher AGC target.
+
+Every measurement here ran on the plant of the owner, in receive only, with the commercial
+coordinator on. The bridge is an ESP32 devkit with a CC1101 module on wires and SPI at 6 MHz. An
+Enhanced ACK of the coordinator proves that the coordinator received the Data frame of a device.
+Each such frame counts as intact or corrupted at the bridge, at the RSSI that the bridge reads.
+
+The damage. Evening of 2026-12-02, with a transfer for each byte of the FIFO read and the default
+drive strength of the pins:
+
+| RSSI of the frame | AGCCTRL2 0x43, AGCCTRL1 0x40 | AGCCTRL2 0x47, AGCCTRL1 0x49 |
+|---|---|---|
+| -66 dBm or more | 100 of 100 intact | 57 of 57 intact |
+| -67 to -69 dBm | 44 of 50 | 16 of 16 |
+| -70 to -71 dBm | 21 of 59 | 51 of 56 |
+| -72 to -73 dBm | 33 of 72 | 24 of 34 |
+| -74 to -75 dBm | 15 of 77 | 8 of 16 |
+| -76 to -77 dBm | 5 of 31 | 5 of 16 |
+| -78 dBm or less | 0 of 37 | 1 of 17 |
+
+The noise floor reads -102 dBm in the 135 kHz filter, so thermal noise is not the limit at -72 dBm.
+
+The corrupted copies show where the damage comes from:
+
+- A corrupted copy has one wrong bit in most cases. A repair finds the wrong bits: it flips one or
+  two bits, or a burst inside 12 bits, until the CCM MIC and the MAC FCS verify. It repairs 148 of
+  the 208 corrupted copies of the first column, and 97 of these have one wrong bit.
+- The wrong bits sit where the firmware reads the FIFO. With the threshold at 33 bytes (FIFOTHR
+  0x47), 58 of the 209 wrong bits of these copies are in frame byte 32 and 30 in bytes 64 and 65.
+  An even spread gives about 3 for each byte.
+- The peak follows the threshold. At 56 bytes (0x4D), 72 of 134 wrong bits are in byte 56. At 60
+  bytes (0x4E), 13 of 32 are in byte 60. At 4 bytes (0x40) the wrong bits spread over the frame.
+- The 29-byte Enhanced ACK of a device puts 32 bytes in the FIFO, under the threshold of 33, so no
+  read falls inside it: 29 of 502 arrive corrupted. With the threshold at 4 bytes, 21 of 96 do.
+- With IOCFG2 at 0x2F the chip gives no threshold edge. The peak at byte 32 goes away, and 3 of 12
+  long frames of the two strongest devices do not arrive, against none of 92.
+
+Four receiver settings leave the share of intact long frames where the Tado values have it (126 of
+369, from the 7 devices at -68 dBm or weaker): AGC freeze at the sync word (AGCCTRL0 0x95, 32%), no
+frequency offset compensation (FOCCFG 0x14, 31%), a data rate offset compensation of 3.125% (BSCFG
+0x6D, 28%) and the carrier sense gate (FOCCFG 0x36, 32%). A 203 kHz filter (MDMCFG4 0x8A) gives 8%.
+
+The cause. Night of 2026-12-02, a bench firmware with the FIFO read as a switch, the Tado AGC
+values, captures of 10 minutes. The level is the one at which half of the copies are intact, from a
+logistic fit:
+
+| RX FIFO read | level | wrong bits |
+|---|---|---|
+| a transfer for each byte, default drive | -72.8 and -70.9 dBm | 49 in 79 frames, 20 in 39 |
+| the same, SCK, MOSI and CS at the weakest drive strength | -80.1 dBm | 5 in 69 frames |
+| the data bytes in one transfer | -79.3 dBm | 3 in 45 frames |
+| at 8 MHz, a transfer for each byte, or one transfer | -74.8 dBm | 30 in 81 frames, 13 in 45 |
+| at 2 MHz, one transfer | -74.5 dBm | 33 in 85 frames |
+
+- The weakest drive gains 7.2 dB (standard error 1.4) and the single transfer 6.5 dB (1.6). The
+  peaks at bytes 32 and 64 go away with each of them.
+- A burst of the clock alone, with CS high, 1.6 ms after each read, makes a second group of wrong
+  bits 10 bytes after the read: 7 at bytes 41 to 44, against 1 without the burst. So the clock line
+  of the ESP32 does the damage, and the bytes that the chip sends back do not.
+- The length of the read is not the cause: 32 bytes take 91 to 99 us with a transfer for each byte
+  and 58 to 66 us in one transfer.
+- A FIFO read at another clock than the other SPI accesses takes the peaks away and spreads wrong
+  bits over the whole frame. The cause is not known, so the read keeps the 6 MHz of every access.
+- The SPI link stays clean with the weakest drive: no frame with a good PHY CRC fails the MIC, 0 of
+  137 that night and 0 of 406 the next morning.
+
+The cure. The sketch sets SCK, MOSI and CS to the weakest drive strength after `SPI.begin`, and
+`ccReadFifo` sends the data bytes of the read in one transfer. The register set of the host loads
+AGCCTRL2 0x47 and AGCCTRL1 0x49. Morning of 2026-12-03, a bench firmware with the old read as a
+switch, alternated captures of 4 minutes, two for each line, long frames from the 7 devices at -68
+dBm or weaker:
+
+| AGCCTRL2, AGCCTRL1 | RX FIFO read | intact | corrupted | at -80 dBm or less |
+|---|---|---|---|---|
+| 0x43, 0x40 | a transfer for each byte, default drive | 57 of 91 | 22 | 0 of 7 intact |
+| 0x43, 0x40 | one transfer, weakest drive | 73 of 93 | 12 | 3 of 3 |
+| 0x43, 0x40 | a transfer for each byte, strongest drive | 34 of 96 | 47 | 0 of 14 |
+| 0x47, 0x49 | a transfer for each byte, default drive | 46 of 58 | 12 | 1 of 13 |
+| 0x47, 0x49 | one transfer, weakest drive | 84 of 86 | 0 | 10 of 10 |
+
+The frames that are neither intact nor corrupted did not arrive. The strongest drive loses 4.3 dB
+(standard error 1.0) against the default one. A build of the sketch as it is in this tree, with the
+register set of the host, then received 98 of 98 frames intact in 9 minutes, 8 of them at -86 dBm.
+
+AGCCTRL2 0x47 is MAGN_TARGET 7 (42 dB) in place of the 3 (33 dB) of the Tado firmware. With the old
+read, in captures of 12 minutes that alternate the two sets, the level at which half of the copies
+are intact moves from -72.4 dBm (90 frames) to -74.5 dBm (212 frames): 2.1 dB, standard error 0.7.
+Against all four captures with the Tado values of that evening (426 frames, -71.2 dBm) the gain is
+3.3 dB, standard error 0.5. Why a higher AGC target helps is not known.
+
+AGCCTRL1 0x49 goes with it. The carrier sense point of the chip follows MAGN_TARGET, 9 dB up by the
+datasheet, and MCSM1 CCA_MODE=3 uses that point as a gate before a transmission.
+CARRIER_SENSE_ABS_THR at -7 dB, its lowest step, takes 7 dB back. The point itself is not measured:
+the traffic of the plant has too few frames near it. Measured with both sets: at -96 dBm and below,
+the chip shows a clear channel in all but 2 of about 7900 samples, and it shows a carrier on the
+coordinator at -22 dBm. The RSSI reading does not move with MAGN_TARGET. The coordinator reads
+-22 dBm and the device with the most frames reads -72 dBm with both values, so the threshold of the
+listen before talk keeps its meaning.
+
+FIFOTHR stays 0x47. With the old read, a threshold of 56 bytes moves the level by 0.0 dB (standard
+error 0.6, 292 frames): half of the device frames are 75 to 88 bytes long and need one read in any
+case. It also leaves 1.3 ms between the threshold and the overflow of the FIFO, in place of 5 ms.
+
+Open points. The path of the clock into the receiver is not measured: the antenna, or the supply of
+the module. The disturbance changes from one day to the next: with the old read and the Tado values,
+35 to 41% of the long frames from the weak devices were intact in the night and 63% the next
+morning. The cause of that change is not known.

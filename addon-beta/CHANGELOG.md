@@ -393,3 +393,228 @@ pre-release has its notes here.
   ([#35](https://github.com/CappyT/freedo/pull/35), thanks @GrayTheZebra).
 - Dashboard: a schedule block stays in place while its time is typed
   ([#36](https://github.com/CappyT/freedo/pull/36), thanks @aavdiere).
+
+## 0.12.0-beta.12
+
+- Zones: in a room with several devices, only the zone owner gives the room temperature and the
+  demand, as in the device firmware. A room owned by a device always has one elected device: the
+  declared demand reporter, else the declared measuring device, else a wireless sensor, else the
+  wall thermostat, else the first member. The dashboard shows when the device was chosen by default
+  ([#45](https://github.com/CappyT/freedo/issues/45)).
+- Zones: a late report of a replaced zone block from a member that has not taken the newest block
+  no longer undoes a dashboard write, for up to 8 minutes; the member gets the newest block again
+  ([#44](https://github.com/CappyT/freedo/issues/44)).
+- Wall thermostat: `PUT /api/install/devices/{ref}/interface_module` and a dashboard form set the
+  interface module id of a thermostat that lost it. A thermostat with no known id keeps its stored
+  id: freedo no longer sends it a configuration without the id
+  ([#37](https://github.com/CappyT/freedo/issues/37)).
+- Boiler: a boiler fault shows as "Boiler fault" with its code on the home page, the boiler page and
+  in Home Assistant, not as a communication warning. A new "Boiler data not updated" warning shows
+  when the boiler values stop changing while the rooms ask for heat.
+- Boiler: the flow limit changes at most every 2 hours and by at least 2 C, so the wall thermostat
+  reads its configuration again less often. Installations with values set by hand keep them.
+- Wireless temperature sensor SU02 ([#47](https://github.com/CappyT/freedo/pull/47), thanks @crbain).
+- Without a boiler connection, the dashboard hides the heating circuits and the boiler links
+  ([#34](https://github.com/CappyT/freedo/issues/34)).
+- Dashboard: a saved order for the room tiles ([#43](https://github.com/CappyT/freedo/pull/43),
+  thanks @XrobproX), and a +/- button for the fields that take negative values
+  ([#49](https://github.com/CappyT/freedo/issues/49)).
+- Radio: a zone measure that the thermostat refused for a moment is sent again with a new id, not
+  lost. The log lines show the message id and the source of each answer.
+- Bridge firmware (optional, still `v2.11`): with the new option `radio_diagnostics` the log shows
+  the bad radio frames around each transmission, for link problems
+  ([#50](https://github.com/CappyT/freedo/issues/50)). A bridge with the beta.11 firmware works as
+  before.
+
+## 0.12.0-beta.13
+
+- Rooms: a device that refuses an overlay write with `4.00` or `4.02` (for example a zone it does
+  not know yet) no longer gets the same write every 2 seconds. freedo ends that overlay timer, logs
+  one warning with the device, the zone and the write, and asks the device once per hour at most to
+  read its configuration again ([#51](https://github.com/CappyT/freedo/issues/51)).
+- Radio: a zone measure that the device acked on the radio is sent once per round, not 4 times. A
+  late answer counts as delivered, and a `5.03` answer ends the round. The log names a member that
+  acks 10 measures in a row with no answer, and again when it answers
+  ([#50](https://github.com/CappyT/freedo/issues/50)).
+- Rooms (experimental, API only): `measure_push: "change"` on a zone sends the zone measure only when
+  the temperature or the demand changes, as the device firmware does, and at least every 5 minutes.
+- Rooms: deleting a room owned by freedo no longer fails.
+- Bridge firmware (optional, still `v2.11`): with `radio_diagnostics` on, the log names the sender
+  and the receiver of each bad radio frame. A bridge with the beta.12 firmware gives the short
+  record, as before.
+
+## 0.12.0-beta.14
+
+- Heating: a wall thermostat could stop following the rooms that freedo owns, with no warning, so
+  the boiler ignored those rooms. The thermostat firmware drops its subscription of room 1 when it
+  registers room 10 (and of room 2 with rooms 20 to 29, and so on). freedo now serves each room on a
+  two-digit path (`z01` to `z99`) and asks the thermostat once to read its configuration again.
+- Heating: freedo now takes the reset that a thermostat sends for a subscription it no longer
+  holds. The log names the room, and `observers[]` of `GET /api/zones` shows `lost`.
+- Heating: new alert `heatDemandLost` ("Heat demand lost") on the thermostat in the dashboard, in
+  `GET /api/health` and as an event type in Home Assistant, when the thermostat does not subscribe
+  again within 35 minutes. freedo then restarts the thermostat by itself, at most once every 2
+  hours. With transmit off it only alerts.
+- Log: the content of a device error report (`PUT d/<serial>/err`).
+
+## 0.12.0-beta.15
+
+- Heating: freedo serves the room measure on `z<N>` again (`z1`, `z10`), as before beta.14. With
+  the two-digit paths of beta.14 the wall thermostat of one plant subscribed to rooms 8 and 10
+  only, so the boiler ignored the other rooms. The reset detection, the `heatDemandLost` alert and
+  the automatic thermostat restart of beta.14 stay. After the update, freedo asks the wall
+  thermostat once to read its configuration again.
+- Heating, known limit: a thermostat that subscribes to room 1 and to room 10 (or to room 2 and a
+  room from 20 to 29, and so on) drops one of the two about every 30 minutes and subscribes again
+  by itself. The log shows each drop, and the alert follows only when it does not subscribe again.
+
+## 0.12.0-beta.16
+
+- Radio: a weak frame of more than 61 bytes could arrive damaged on a bridge that has its radio
+  module on wires. The SPI clock of the ESP32 disturbed the receiver while the firmware read the
+  frame. The bridge firmware of this release keeps the SPI lines quiet, and the daemon loads a
+  higher AGC target. On one plant, 84 of 86 long frames from the 7 weakest devices arrived intact,
+  against 57 of 91 before.
+- Bridge firmware (still `v2.11`): flash the image of this release to get the quiet SPI lines. The
+  daemon also runs with an earlier `v2.11` image.
+- Heating: after a start, and after each session request of a device, freedo reads the endpoints
+  that the device reports to. It writes its own endpoints when the device holds other endpoints or
+  none, as the commercial bridge does. This is the expected end of the sync icon that stays on a
+  device.
+- API: `GET /api/nodes/{id}/dbg/mem` takes a length of 1 to 134 bytes. The response buffer of the
+  device holds 134 bytes, and a longer read wrote past it.
+- API, known limit: `POST /api/nodes/{id}/dbg/stats` makes the valve clear 62 bytes after its
+  response buffer. Use it for a diagnosis, not in a loop.
+- Daemon: a stop signal right after the start gets the whole shutdown, with the final save. The
+  log shows a warning when the HTTP requests do not end inside the shutdown budget.
+- Not run on a real plant yet: the bridge firmware of this release ran in receive only, and the
+  read and the write of the endpoints did not run. This pre-release is the first run.
+
+## 0.12.0-beta.17
+
+- Heating: the wall thermostat keeps every room that freedo owns. Before, a home with room N and a
+  room from N0 to N9 (room 1 and room 10, and so on) lost room N for 30 minutes after each read
+  of the thermostat configuration. The thermostat frees a subscription whose path starts the path
+  of a new one, and freedo served `z1` and `z10`. freedo now serves each room on a two-digit path
+  (`z01` to `z99`), and asks the wall thermostat once to read its configuration again. This ends
+  the known limit of beta.15.
+- Heating: these are the paths of beta.14. On the plant where they failed, the thermostat now
+  registers six rooms in 30 s and keeps them. The bridge of beta.14 damaged weak frames, and the
+  thermostat is the weakest device of that plant.
+- Log: an answer to the endpoint read of beta.16 adds no entry to the unhandled log. Before, each
+  answer added 23 entries, which the counter of the dashboard showed.
+- Run on a real plant with beta.16, 9 devices, after one day on the commercial bridge: the bridge
+  firmware in transmit, and the endpoint read. Each device already held the endpoints of the
+  coordinator, so the endpoint write did not run.
+- Documentation: how to take a plant back from the commercial bridge, with the times of that run.
+
+## 0.12.0-beta.18
+
+- Home Assistant: with "No boiler connection" on, the integration builds no boiler, flow limit,
+  energy or gas entity, and the event Alert raises no boiler fault. The integration reloads when
+  the option changes, and the reload removes the entities that an earlier setup built. A blueprint
+  that reads the sensor Outdoor temperature needs the outdoor sensor of Home Assistant instead.
+- API: `GET /api/boiler` gives `ReportAt`, the time of the last boiler report, and
+  `CircuitDemandAt`, the time of the last report of the circuit demand. `GET /api/health` gives
+  `link` for each device: the transmissions of the last hour, the acknowledged ones, and `weak`
+  from 20 transmissions with less than 80 % acknowledged.
+- Dashboard: the Boiler page shows the age of the boiler report and of the circuit demand. The
+  device list shows a weak radio link as the state of the device. While another coordinator
+  controls the devices, the dashboard shows one banner.
+- Run on a real plant with beta.17, one night, 9 devices, the 6 heating rooms owned by freedo:
+  17659 of 18520 wake-up trains acknowledged (95.4 %), 15 invalid Enhanced ACKs, no device
+  offline, no valve back on its own sensor with `measure_push: change`.
+- Bridge firmware: no change since beta.16. A bridge on the image of beta.16 or beta.17 needs no
+  flash.
+- Not run on a real plant yet: the changes of this release. This pre-release is the first run.
+
+## 0.12.0-beta.19
+
+- Heating: the default weather curve follows the mean outdoor temperature of the last 24 hours. Its
+  fit is on monthly means. On the current reading, the daily swing moved the flow limit twice a day
+  (49 to 51 C on a plant with a highest flow of 56 C), and each change made the wall thermostat
+  register its rooms again and report some of them in frost for 15 to 35 s. A curve of your own
+  keeps the current reading. The mean survives a restart. See issue #53.
+- API: `GET /api/boiler` gives `flowLimit.outdoor.meanC`, the mean that the default curve follows.
+- Dashboard: the chart of the default curve marks the mean.
+- Run on a real plant with beta.18, one night, 9 devices, the 6 heating rooms owned by freedo:
+  8409 of 8889 wake-up trains acknowledged (94.6 %) from 00:33 to 09:53, about 100 s of airtime an
+  hour, no device offline, no boiler fault, no valve back on its own sensor.
+- Bridge firmware: no change since beta.16. A bridge on the image of beta.16 or later needs no
+  flash.
+- Not run on a real plant yet: the changes of this release. This pre-release is the first run.
+
+## 0.12.1-beta.1
+
+- Heating: the heat percent of each room (`heat_pct` in Home Assistant) and the circuit demand
+  survive a short restart, as the boiler values do. A Home Assistant backup stops the add-on for a
+  few seconds, and the wall thermostat sends the heat percent again only when it moves by 5 points.
+  On a plant with a steady demand, `heat_pct` read 0 % for 4 to 8 hours after each nightly backup.
+- Boiler data warning: after a short restart with a circuit demand above 0, the 70 minute clock
+  starts at the start. A frozen boiler during a steady demand no longer waits for the next demand
+  change.
+- Bridge firmware: no change since beta.16. A bridge on the image of beta.16 or later needs no
+  flash.
+- Not run on a real plant yet: the changes of this release. This pre-release is the first run.
+
+## 0.12.1-beta.2
+
+- Radio: the endpoint write after the endpoint read runs. The answer to the read removed the
+  write that it had just queued, so a device that held the endpoints of another coordinator kept
+  them, and its sync icon stayed on. See issue #55.
+- Daemon: with "No boiler connection" on, a wall thermostat without an interface module id raises
+  no alert. It drives no boiler, so it needs no id. See issue #34.
+- Daemon: a valve that reports a low voltage under motor load (state code 13 or 5, the warning
+  `lowVoltage`) raises the low battery alert, whatever its battery voltage at rest. The alert stays
+  on while the valve refuses its moves (code 7), and clears when the valve reports another code, as
+  after new batteries. On one plant a valve read 84 % at rest and no longer moved. See issue #57.
+- Home Assistant: Configure, Changes from Home Assistant sets the end rule of a room temperature
+  that a thermostat card, a voice assistant or an automation sets: "Until I end it" (the default),
+  "Until the next block", "Until the next automatic change", or "For a set time" from 1 minute to
+  7 days. The action `freedo.set_overlay` keeps its own rule. Hot water is not affected. See issue
+  #56.
+- Bridge firmware: no change since beta.16. A bridge on the image of beta.16 or later needs no
+  flash.
+- Not run on a real plant yet: the changes of this release. This pre-release is the first run.
+
+## 0.12.1-beta.3
+
+- Dashboard: with "No boiler connection" on, the row of a wall thermostat with no interface module
+  id offers no id to choose. The thermostat drives no boiler, so it needs no id. See issue #34.
+- Dashboard: the room report and the page Consumption count their days in the time zone of the
+  programs, as the daemon does. A browser in another time zone opened the report on another day for
+  some hours each day, with no chart.
+- Bridge firmware: no change since beta.16. A bridge on the image of beta.16 or later needs no
+  flash.
+- Not run on a real plant yet: the changes of this release. This pre-release is the first run.
+
+## 0.12.1-beta.4
+
+- Dashboard: the row of a wall thermostat with no interface module id offers no id to choose until
+  the page has read the installation. Before, it offered the ids for a moment, also with "No boiler
+  connection" on.
+- Dashboard: the room report shows the year of a day against the date of the plant, not the date of
+  the browser.
+- Bridge firmware: no change since beta.16. A bridge on the image of beta.16 or later needs no
+  flash.
+- Not run on a real plant yet: the changes of this release. This pre-release is the first run.
+
+## 0.12.1-beta.5
+
+- Wall thermostat: with "No boiler connection" on, the device page offers "Clear the id" for an
+  interface module id set by mistake. Clear it while the room calls for no heat: the relay keeps
+  its last state. See issue #37.
+- Radio bridge over Wi-Fi: the bridge can join a network, and the daemon reaches it over an
+  encrypted link. Set `bridge_address` and `bridge_key` in the add-on. See docs/OPERATION.md.
+- Radio bridge update: Settings, Radio bridge writes the bridge firmware of this release, over USB
+  or Wi-Fi. A bridge goes back to its previous image when the radio does not start on the new one.
+  A bridge on the image of beta.16 cannot update itself: flash this image once over USB. The update
+  then fails after a few seconds with that message, and the radio goes on with the old image.
+- Bridge firmware: boards with an SX1276 radio, next to the CC1101.
+- A valve that answers 4.06 to the read of its external interface endpoints gets the endpoints of
+  freedo, and a read with no answer goes out again after 10 minutes.
+- A zone learned from old traffic no longer wins over the zone of the installation.
+- The daemon resets a bridge that answers at no baud rate through RTS.
+- Bridge firmware: changed since beta.16. The CC1101 path ran on the owner's plant.
+- Not run on a real plant yet: the release of the bridge image with the add-on. This pre-release
+  is the first run.

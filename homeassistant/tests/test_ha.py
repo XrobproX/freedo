@@ -51,9 +51,11 @@ from pytest_homeassistant_custom_component.common import (  # noqa: E402
 
 import custom_components.freedo  # noqa: E402,F401  # the target of the client patch
 from custom_components.freedo.api import FreedoApiError, FreedoConnectionError  # noqa: E402
+from custom_components.freedo.cloud import CloudError, CloudLoginPending  # noqa: E402
 from custom_components.freedo.const import CONF_ROOM_TEMP_PAUSED  # noqa: E402
 from custom_components.freedo.model import OFFSET_MODES, ZONE_OVERLAY_RULES  # noqa: E402
 from custom_components.freedo.rooms import async_set_source  # noqa: E402
+from custom_components.freedo import sensor as freedo_sensor  # noqa: E402
 from test_model import (  # noqa: E402
     BOILER,
     CIRCUITS,
@@ -1430,7 +1432,7 @@ async def open_branch(hass, entry, branch):
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] is FlowResultType.MENU
     assert result["step_id"] == "init"
-    assert result["menu_options"] == ["rooms", "outdoor"]
+    assert result["menu_options"] == ["rooms", "outdoor", "changes", "cloud"]
     return await hass.config_entries.options.async_configure(
         result["flow_id"], {"next_step_id": branch}
     )
@@ -2010,6 +2012,65 @@ async def test_outdoor_branch_keeps_the_room_options(hass, client):
     with patch("custom_components.freedo.FreedoClient", return_value=client):
         await save_outdoor(hass, entry, {})
     assert entry.options == rooms
+
+
+async def save_changes(hass, entry, user_input):
+    result = await open_branch(hass, entry, "changes")
+    assert result["step_id"] == "changes"
+    with patch("custom_components.freedo.FreedoClient", return_value=entry.runtime_data.coordinator.client):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], user_input)
+        await hass.async_block_till_done()
+    return result
+
+
+async def test_set_temperature_takes_the_end_rule_of_the_options(hass, client):
+    entry = await setup_entry(hass, client, options={"outdoor_entity": "sensor.outdoor"})
+    await call(hass, SERVICE_SET_TEMPERATURE, {ATTR_ENTITY_ID: BEDROOM, ATTR_TEMPERATURE: 21})
+    assert client.end_rules == [("setpoint", 2, "manual", None)]
+
+    result = await save_changes(hass, entry, {"setpoint_end_rule": "until_next"})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {"outdoor_entity": "sensor.outdoor", "setpoint_end_rule": "until_next"}
+    client.end_rules.clear()
+    await call(hass, SERVICE_SET_TEMPERATURE, {ATTR_ENTITY_ID: BEDROOM, ATTR_TEMPERATURE: 21})
+    await call(hass, SERVICE_SET_HVAC_MODE, {ATTR_ENTITY_ID: BEDROOM, ATTR_HVAC_MODE: HVACMode.HEAT})
+    assert client.end_rules == [("setpoint", 2, "until_next", None)] * 2
+    # The action of freedo keeps its own rule.
+    client.end_rules.clear()
+    await call_freedo(hass, "set_overlay", {ATTR_ENTITY_ID: BEDROOM, "temperature": 21})
+    assert client.end_rules == [("setpoint", 2, "manual", None)]
+
+    result = await save_changes(
+        hass, entry, {"setpoint_end_rule": "timer", "setpoint_end_sec": {"hours": 2}}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["setpoint_end_sec"] == 7200
+    client.end_rules.clear()
+    await call(hass, SERVICE_SET_TEMPERATURE, {ATTR_ENTITY_ID: BEDROOM, ATTR_TEMPERATURE: 21})
+    assert client.end_rules == [("setpoint", 2, "timer", 7200)]
+
+    # The form shows the stored rule and length.
+    result = await open_branch(hass, entry, "changes")
+    assert suggested(result, "setpoint_end_rule") == "timer"
+    assert suggested(result, "setpoint_end_sec") == {"days": 0, "hours": 2, "minutes": 0, "seconds": 0}
+    hass.config_entries.options.async_abort(result["flow_id"])
+
+    # A rule other than timer drops the length.
+    await save_changes(hass, entry, {"setpoint_end_rule": "manual"})
+    assert entry.options == {"outdoor_entity": "sensor.outdoor", "setpoint_end_rule": "manual"}
+
+
+@pytest.mark.parametrize("length", [None, {"seconds": 30}, {"days": 7, "seconds": 1}])
+async def test_changes_refuse_a_timer_out_of_range(hass, client, length):
+    entry = await setup_entry(hass, client)
+    user_input = {"setpoint_end_rule": "timer"}
+    if length is not None:
+        user_input["setpoint_end_sec"] = length
+    result = await save_changes(hass, entry, user_input)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"setpoint_end_sec": "timer_length"}
+    assert "setpoint_end_rule" not in entry.options
+    hass.config_entries.options.async_abort(result["flow_id"])
 
 
 async def test_options_while_the_entry_is_not_loaded(hass, client):
@@ -3532,6 +3593,77 @@ async def test_flow_switches_need_a_daemon_that_serves_the_flags(hass, client):
     assert not has_entity(hass, entry, "switch", "flow_auto_adapt")
 
 
+# Hub entities of the boiler, the flow limit and the fuel estimate, as
+# (platform, key), with a flow circuit and the energy and gas views served. The
+# sensors come from the descriptions, so a new boiler sensor is in the list.
+BOILER_ENTITIES = (
+    ("binary_sensor", "boiler_fault"),
+    ("binary_sensor", "boiler_data_stale"),
+    *(
+        ("sensor", f"boiler_{d.key}")
+        for d in (
+            *freedo_sensor.BOILER_SENSORS,
+            *freedo_sensor.ENERGY_SENSORS,
+            *freedo_sensor.GAS_SENSORS,
+            freedo_sensor.ENERGY_STATUS,
+            freedo_sensor.GAS_STATUS,
+            freedo_sensor.GAS_METER,
+        )
+    ),
+    ("sensor", "circuit1_servedC"),
+    ("sensor", "circuit1_computedC"),
+    ("number", "circuit1_flow_limit"),
+    ("number", "boiler_max_power"),
+    ("number", "boiler_min_power"),
+    ("number", "boiler_max_gas"),
+    ("number", "boiler_min_gas"),
+    ("switch", "flow_default_curve"),
+    ("switch", "flow_auto_adapt"),
+)
+
+
+def with_boiler_views(client):
+    with_flow_circuit(client)
+    with_gas(client)
+
+
+@pytest.mark.parametrize("no_boiler", [False, True])
+async def test_no_boiler_builds_no_boiler_entity(hass, client, no_boiler):
+    with_boiler_views(client)
+    client.settings_json["no_boiler"] = no_boiler
+    entry = await setup_entry(hass, client)
+    # The energy and gas sensors appear at a poll: one passes before the check.
+    await poll(hass)
+    for platform, key in BOILER_ENTITIES:
+        assert has_entity(hass, entry, platform, key) is not no_boiler, key
+    # The rooms and the devices keep their entities.
+    assert has_entity(hass, entry, "climate", "zone1_climate")
+    assert has_entity(hass, entry, "switch", "aaaa_child_lock")
+
+
+async def test_no_boiler_removes_the_boiler_entities_and_brings_them_back(hass, client):
+    with_boiler_views(client)
+    entry = await setup_entry(hass, client)
+    await poll(hass)
+    runtime = entry.runtime_data
+    assert all(has_entity(hass, entry, p, k) for p, k in BOILER_ENTITIES)
+
+    client.settings_json["no_boiler"] = True
+    await poll(hass)
+    # The poll saw the option and reloaded the entry, which removed the boiler
+    # entities from the registry: none stays as unavailable.
+    assert entry.runtime_data is not runtime
+    for platform, key in BOILER_ENTITIES:
+        assert not has_entity(hass, entry, platform, key), key
+    assert has_entity(hass, entry, "climate", "zone1_climate")
+
+    client.settings_json["no_boiler"] = False
+    await poll(hass)
+    await poll(hass)
+    for platform, key in BOILER_ENTITIES:
+        assert has_entity(hass, entry, platform, key), key
+
+
 async def test_flow_limit_shows_the_default_until_a_value_is_set(hass, client):
     # The daemon serves defaultC (48) to a circuit with no value of its own.
     with_flow_circuit(client, servedC=48)
@@ -4140,18 +4272,40 @@ async def test_boiler_fault_follows_the_fault(hass, client):
     await refresh(hass, entry)
     assert hass.states.get(fault).state == "off"
     assert hass.states.get(fault).attributes["codes"] == []
+    assert hass.states.get(fault).attributes["diagnostic_code"] == 291
     client.boiler_json.update(Fault=True, FaultCodes=[291, 1110])
     await refresh(hass, entry)
     state = hass.states.get(fault)
     assert state.state == "on"
     assert state.attributes["device_class"] == "problem"
     assert state.attributes["codes"] == [291, 1110]
+    assert state.attributes["diagnostic_code"] == 291
     # A fault the boiler did not name: on, with no code.
     client.boiler_json.update(Fault=True, FaultCodes=[])
     await refresh(hass, entry)
     state = hass.states.get(fault)
     assert state.state == "on"
     assert state.attributes["codes"] == []
+
+
+async def test_boiler_data_stale_is_no_communication_warning(hass, client):
+    # The daemon raises DataStale on /api/boiler: a boiler that does not update
+    # under demand. The Communication warning sensors keep the radio link flags.
+    entry = await setup_entry(hass, client)
+    stale = entity_id(hass, entry, "binary_sensor", "boiler_data_stale")
+    assert er.async_get(hass).async_get(stale).entity_category == "diagnostic"
+    # A daemon that does not send the flag: unknown.
+    assert hass.states.get(stale).state == "unknown"
+    client.boiler_json.update(DataStale=False)
+    await refresh(hass, entry)
+    assert hass.states.get(stale).state == "off"
+    client.boiler_json.update(DataStale=True)
+    await refresh(hass, entry)
+    state = hass.states.get(stale)
+    assert (state.state, state.attributes["device_class"]) == ("on", "problem")
+    warning = entity_id(hass, entry, "binary_sensor", "aaaa_commsWarnings")
+    assert "boilerDataStale" not in hass.states.get(warning).attributes["warnings"]
+    assert hass.states.get(entity_id(hass, entry, "binary_sensor", "aaaa_fault")).state == "off"
 
 
 # --- alert event ---
@@ -4166,6 +4320,7 @@ async def test_alert_event_announces_each_new_alert_once(hass, client):
     alert = entity_id(hass, entry, "event", "alert")
     assert hass.states.get(alert).attributes["event_types"] == [
         "low_battery", "device_fault", "valve_warning", "device_offline", "boiler_fault",
+        "heat_demand_lost",
     ]
     # The low battery of aaaa and the fault of cccc hold at the start: no event.
     assert hass.states.get(alert).state == "unknown"
@@ -4179,7 +4334,7 @@ async def test_alert_event_announces_each_new_alert_once(hass, client):
     assert seen == []
 
     health_device(client, "aaaa").update(deviceWarnings=["notMounted"], offline=True)
-    client.boiler_json.update(Fault=True, FaultCodes=[291])
+    client.boiler_json.update(Fault=True, FaultCodes=[291], DiagnosticCode=291)
     await refresh(hass, entry)
     # The alerts of one poll go out one second apart, so the state of the
     # entity, the time of its last event, changes at each one.
@@ -4189,7 +4344,7 @@ async def test_alert_event_announces_each_new_alert_once(hass, client):
         await hass.async_block_till_done()
     events = [(a["event_type"], a["room"], a["device"], a["details"]) for a in seen]
     assert events == [
-        ("boiler_fault", None, None, ["291"]),
+        ("boiler_fault", None, None, ["291", "diagnostic 291"]),
         ("device_offline", "Living", "Living (VA0000000001)", []),
         ("valve_warning", "Living", "Living (VA0000000001)", ["notMounted"]),
     ]
@@ -4203,6 +4358,32 @@ async def test_alert_event_announces_each_new_alert_once(hass, client):
     health_device(client, "aaaa")["offline"] = True
     await refresh(hass, entry)
     assert [a["event_type"] for a in seen[3:]] == ["device_offline"]
+
+
+async def test_alert_event_announces_a_lost_heat_demand_with_the_rooms(hass, client):
+    entry = await setup_entry(hass, client)
+    alert = entity_id(hass, entry, "event", "alert")
+    seen = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda e: seen.append(e.data["new_state"].attributes)
+        if e.data["entity_id"] == alert else None,
+    )
+    lost = {"device": "RU0000000001", "short": "cccc", "label": "Hall",
+            "alerts": ["heatDemandLost"], "zones": [1, 2, 7]}
+    client.health_json["alerts"] = [lost]
+    await refresh(hass, entry)
+    assert [(a["event_type"], a["device"], a["details"]) for a in seen] == [
+        ("heat_demand_lost", "Hall (RU0000000001)", ["Living", "Bedroom", "7"]),
+    ]
+    # It raises nothing more while it holds, and a new event when it comes back.
+    await refresh(hass, entry)
+    assert len(seen) == 1
+    client.health_json["alerts"] = []
+    await refresh(hass, entry)
+    client.health_json["alerts"] = [lost]
+    await refresh(hass, entry)
+    assert len(seen) == 2
 
 
 # --- changes of the installation ---
@@ -4405,3 +4586,115 @@ async def test_a_daemon_that_waits_after_an_import_logs_one_error(hass, client, 
     client.health_json = health
     await poll(hass)
     assert hass.states.get(LIVING).state != "unavailable"
+
+
+# --- import from the tado cloud ---
+
+
+class FakeCloud:
+    """The cloud client of the options flow. The first confirmation is early."""
+
+    homes_json = {"5": "Home"}
+    pending = 1
+
+    def __init__(self, session) -> None:
+        self.left = self.pending
+
+    async def start_login(self):
+        return "https://login.example/device", "ABC123"
+
+    async def finish_login(self):
+        if self.left:
+            self.left -= 1
+            raise CloudLoginPending("authorization_pending")
+
+    async def homes(self):
+        return self.homes_json
+
+    async def snapshot(self, home):
+        return {
+            "timezone": "Europe/Rome",
+            "zones": [{"id": 8, "name": "Attic"}, {"id": 9, "name": "Living"}],
+        }
+
+
+IMPORT_PREVIEW = {
+    "zones": [
+        {
+            "id": 8, "number": 7, "name": "Attic", "create": True,
+            "programs": [{"entries": [{"setpoint_c": 18.0, "enabled": True}, {"setpoint_c": 21.5, "enabled": True}]}],
+        },
+        {"id": 9, "number": 1, "name": "Living", "create": False, "programs": None},
+    ]
+}
+
+
+async def test_cloud_import_previews_and_writes_the_chosen_rooms(hass, client):
+    client.imported = []
+
+    async def preview(snapshot):
+        return IMPORT_PREVIEW
+
+    async def run(snapshot):
+        client.imported.append(snapshot)
+        return IMPORT_PREVIEW
+
+    client.preview_import, client.run_import = preview, run
+    entry = await setup_entry(hass, client)
+    configure = hass.config_entries.options.async_configure
+    with patch("custom_components.freedo.config_flow.CloudClient", FakeCloud):
+        result = await open_branch(hass, entry, "cloud")
+        assert result["step_id"] == "cloud"
+        assert result["description_placeholders"]["code"] == "ABC123"
+        result = await configure(result["flow_id"], {})
+        assert result["errors"] == {"base": "cloud_pending"}
+        result = await configure(result["flow_id"], {})
+        assert result["step_id"] == "cloud_rooms"
+        assert "| Attic | - | 18 - 21.5 °C |" in result["description_placeholders"]["rooms"]
+        assert "| Living | Living | - |" in result["description_placeholders"]["rooms"]
+        assert result["data_schema"]({}) == {"room": ["8"]}
+        result = await configure(result["flow_id"], {"room": []})
+        assert result["errors"] == {"room": "cloud_choose"}
+        result = await configure(result["flow_id"], {"room": ["8"]})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "cloud_done"
+    assert client.imported == [{"timezone": "Europe/Rome", "zones": [{"id": 8, "name": "Attic"}]}]
+
+
+async def test_cloud_import_logs_in_again_after_a_failed_read(hass, client):
+    entry = await setup_entry(hass, client)
+    logins = []
+
+    class Failing(FakeCloud):
+        homes_json = {"5": "Home", "6": "Cabin"}
+        pending = 0
+
+        async def start_login(self):
+            logins.append(self)
+            return "https://login.example/device", f"CODE{len(logins)}"
+
+        async def snapshot(self, home):
+            raise CloudError("tado cloud: HTTP 500")
+
+    with patch("custom_components.freedo.config_flow.CloudClient", Failing):
+        result = await open_branch(hass, entry, "cloud")
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+        assert result["step_id"] == "cloud_home"
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {"home": "5"})
+    assert result["step_id"] == "cloud"
+    assert result["errors"] == {"base": "cloud_read_failed"}
+    assert result["description_placeholders"]["code"] == "CODE2"
+    assert len(logins) == 2
+
+
+async def test_cloud_import_shows_the_refusal_of_the_daemon(hass, client):
+    async def preview(snapshot):
+        raise FreedoApiError(400, "zones[0].blocks: no")
+
+    client.preview_import = preview
+    entry = await setup_entry(hass, client)
+    with patch("custom_components.freedo.config_flow.CloudClient", FakeCloud), patch.object(FakeCloud, "pending", 0):
+        result = await open_branch(hass, entry, "cloud")
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+    assert result["reason"] == "cloud_refused"
+    assert "zones[0].blocks: no" in result["description_placeholders"]["error"]

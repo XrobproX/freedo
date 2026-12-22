@@ -25,6 +25,9 @@
 //   CSL state machine never does.
 //   The host can switch on a listen before talk (CMD_LBT). It runs before the first
 //   frame of a train and of a pair beacon, and never before an Enhanced ACK.
+//   The host can ask for a short record of each frame with a bad PHY CRC that a queued
+//   job saw in its ACK or follow window (CMD_BADFRAMES): level 1 keeps 3 bytes of the
+//   frame, level 2 keeps the 23 bytes that hold any 802.15.4 header with its addresses.
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -32,6 +35,7 @@
 #include <string.h>
 
 #include "esp_task_wdt.h"
+#include "driver/gpio.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -40,12 +44,26 @@
 
 // ---------------------------------------------------------------- board wiring
 
-static const int PIN_SCK = 18;
-static const int PIN_MISO = 21;  // moved off GPIO19 (suspected dead input)
-static const int PIN_MOSI = 23;
-static const int PIN_CS = 5;
-static const int PIN_GDO0 = 25;
-static const int PIN_GDO2 = 26;
+// The CC1101 wiring. setup() replaces it when it finds an SX1276 board instead.
+static int PIN_SCK = 18;
+static int PIN_MISO = 21;  // moved off GPIO19 (suspected dead input)
+static int PIN_MOSI = 23;
+static int PIN_CS = 5;
+static int PIN_GDO0 = 25;
+static int PIN_GDO2 = 26;
+
+// LILYGO LoRa32 with an SX1276. DIO0 and DIO1 take the place of GDO0 and GDO2. The reset
+// line is GPIO23 on V2.1 and GPIO14 on V1.
+static const int SX_PIN_SCK = 5;
+static const int SX_PIN_MISO = 19;
+static const int SX_PIN_MOSI = 27;
+static const int SX_PIN_CS = 18;
+static const int SX_PIN_DIO0 = 26;
+static const int SX_PIN_DIO1 = 33;
+static const int SX_PIN_RESET[] = {23, 14};
+
+static const uint8_t CC_FIND_TRIES = 3;
+static const uint32_t CC_FIND_WAIT_MS = 20;
 
 // --------------------------------------------------------------- serial layout
 
@@ -85,7 +103,10 @@ enum : uint8_t {
   CMD_PAIRWIN = 0x0E,
   CMD_CONFIGURED = 0x0F,
   CMD_AIRTIME = 0x10,
-  CMD_LBT = 0x11
+  CMD_LBT = 0x11,
+  CMD_BADFRAMES = 0x12,
+  CMD_WIFI = 0x13,
+  CMD_FLASH = 0x14
 };
 
 // Status bytes of the response header. The host maps every one of them.
@@ -226,11 +247,42 @@ static const uint8_t CSL_ANCHORS = 16;
 static const uint64_t CSL_GUARD_PPM = 30;
 static const uint32_t CSL_GUARD_MAX_US = CSL_PERIOD_US / 2;
 
+// A device that lost its coordinator sends a Router Solicitation every 3.000 s. That period is
+// a multiple of the CSL period, so another device that samples at its phase loses a third of
+// its Data frames for hours. The bridge learns the period of each sender and takes another sample.
+static const uint8_t BEACONS = 16;
+static const uint8_t BEACON_TRUST = 2;           // periods in a row before a beacon counts
+static const uint8_t BEACON_HITS_MAX = 8;
+static const uint32_t BEACON_MIN_US = 900000;
+static const uint32_t BEACON_MAX_US = 20000000;
+static const uint32_t BEACON_TOL_US = 12000;     // the sender listens first, 0 to 4 ms, and the clocks drift
+static const uint8_t BEACON_MAX_MISSED = 20;     // periods with no frame before it is forgotten
+// The sample that a job takes instead is at most this many periods later.
+static const uint8_t BEACON_MAX_SKIP = 2;
+// From the sample, the device listens through the rest of the train and the gap, and then come
+// a Data frame and its Enhanced ACK.
+static const uint32_t BEACON_BEFORE_US = 10000;
+static const uint32_t BEACON_AFTER_US = 12000 + 23000 + 14000;
+
 static const uint8_t CSL_NEIGHBORS = 16;
 static const uint8_t CSL_NEIGHBOR_DEPTH = 32;  // one fragmented datagram batch
 static const uint8_t CSL_JOB_POOL = 128;
 static const uint8_t CSL_JOB_NONE = 0xFF;
 static const uint8_t CSL_COMPLETE_DEPTH = 8;
+// Bad-CRC frames kept per job and per window (ACK, follow). The rest only count.
+static const uint8_t CSL_BAD_PER_WINDOW = 4;
+static const uint8_t CSL_BAD_MAX = 2 * CSL_BAD_PER_WINDOW;
+// Bytes after the length byte that a record keeps. FCF 2, sequence 1, and at most 2 PAN IDs
+// and 2 extended addresses of 8 bytes each: no header of 802.15.4 is longer.
+static const uint8_t CSL_BAD_HEAD = 23;
+// CMD_BADFRAMES levels: 0 off, 1 the record of type 2 (3 bytes), 2 the record of type 3.
+static const uint8_t BAD_LEVEL_SHORT = 1;
+static const uint8_t BAD_LEVEL_HEAD = 2;
+// The length byte of an Enhanced ACK: a device that sent one was awake at the sample.
+static const uint8_t CSL_ACK_LEN_BYTE = 29;
+// An SX1276 takes the Enhanced ACK of a peer up to this level at a fixed gain (sx1276.h). It is
+// tested up to -47 dBm. A stronger one could overload the receiver, so the AGC stays on for it.
+static const int FIXED_GAIN_MAX_DBM = -40;
 static const uint8_t CSL_INBOUND_DEPTH = 32;
 
 // A batch of CSL_NEIGHBOR_DEPTH jobs for one neighbour has to be admitted while
@@ -295,7 +347,7 @@ static const uint32_t EB_GAP_US = 3968;
 // ------------------------------------------------------------- task parameters
 
 static const uint32_t RADIO_STACK = 8192;
-static const uint32_t SERIAL_STACK = 4096;
+static const uint32_t SERIAL_STACK = 8192;  // the GCM and the Wi-Fi start run on it
 static const UBaseType_t RADIO_PRIO = 3;
 static const UBaseType_t SERIAL_PRIO = 3;
 static const int RADIO_CORE = 1;
@@ -308,6 +360,9 @@ static const size_t OUT_BUF_MAX = 4 + MAX_PAYLOAD;
 
 static const uint32_t RADIO_IDLE_TICK_MS = 8;
 static const uint32_t RX_ASSEMBLE_TICK_MS = 5;  // FIFO fills in ~10 ms at 50 kBaud
+// An SX1276 looks at its FIFO by the clock and leaves a look that comes early empty-handed, so
+// it needs the next look sooner (sx1276::rxPump).
+static const uint32_t RX_ASSEMBLE_TICK_SX_MS = 2;
 // Before the first byte of a frame the assembler is idle, so a lost GDO2 edge
 // leaves this tick as the only pump. The 64-byte FIFO overflows ~11 ms after the
 // frame starts, so the tick has to stay well below that.
@@ -321,6 +376,7 @@ static const uint32_t HOST_SPI_HOLDOFF_MS = 500;  // host drives the radio itsel
 
 struct CmdMsg {
   uint8_t cmd;
+  bool usb;  // it came over USB
   uint16_t len;
   uint8_t payload[MAX_PAYLOAD];
 };
@@ -361,8 +417,23 @@ struct CslAnchor {
   bool valid;
   uint8_t shortAddr[2];
   uint8_t misses;
+  uint8_t rssi;  // of the last Enhanced ACK, as the CC1101 encodes it
   uint64_t sampleUs;
   uint64_t refreshUs;
+};
+
+enum : uint8_t { BAD_WINDOW_ACK = 0, BAD_WINDOW_FOLLOW = 1 };
+
+// What the host gets of a frame with a failed PHY CRC: the length byte as received,
+// the first bytes after it and the status of the receiver.
+struct CslBadFrame {
+  uint8_t window;
+  uint8_t len;
+  uint8_t headLen;  // bytes of head that the frame had
+  uint8_t head[CSL_BAD_HEAD];
+  uint8_t rssi;
+  uint8_t lqi;
+  uint8_t freqest;
 };
 
 struct CslCompletion {
@@ -373,6 +444,9 @@ struct CslCompletion {
   uint8_t ackLen;
   uint8_t ack[MAX_RX_RAW];
   CslFollow follow;
+  uint8_t badCount;
+  uint8_t badNext;  // the next record that a poll sends
+  CslBadFrame bad[CSL_BAD_MAX];
 };
 
 struct CslInbound {
@@ -414,6 +488,7 @@ struct CslTxn {
   uint8_t outcome;
   uint8_t sent;
   bool sawInvalid;
+  bool sawAckLen;  // a bad-CRC frame in the ACK window had the Enhanced ACK length byte
   bool targetStored;
   bool anchored;     // the train is timed on an anchor, so its end is fixed
   bool lbtPending;   // the listen before the first frame is not done yet
@@ -428,6 +503,10 @@ struct CslTxn {
   uint8_t ack[MAX_RX_RAW];
   uint8_t ackLen;
   CslFollow follow;
+  uint8_t badCount;
+  uint8_t badAck;
+  uint8_t badFollow;
+  CslBadFrame bad[CSL_BAD_MAX];
 };
 
 struct RxAssembler {
@@ -479,6 +558,9 @@ static uint32_t airBudgetMs = 0;
 // Listen before talk, set by CMD_LBT. Off after boot and after CMD_RESET.
 static bool lbtOn = false;
 static int8_t lbtThresholdDbm = LBT_THRESHOLD_DEFAULT_DBM;
+// Bad-CRC frame records for the CSLQUEUE poll, set by CMD_BADFRAMES: 0 off, else the level.
+// Off after boot and after CMD_RESET, so a host that never asks gets the poll replies of v2.11 only.
+static uint8_t badFrameLevel = 0;
 // The instant from which the RSSI of the receiver is valid: set when the chip enters RX.
 static uint64_t rxValidUs = 0;
 
@@ -678,6 +760,12 @@ static void IRAM_ATTR gdo2Isr() {
   }
 }
 
+#include "sx1276.h"
+
+static uint32_t rxAssembleTickMs() {
+  return sx1276::active ? RX_ASSEMBLE_TICK_SX_MS : RX_ASSEMBLE_TICK_MS;
+}
+
 // --------------------------------------------------------------- SPI primitives
 
 static void spiUseFast(bool fast) {
@@ -688,6 +776,10 @@ static void spiUseFast(bool fast) {
 // Full-duplex transfer of n bytes in place, framed by CS. Do not read MISO to
 // poll the chip-ready line: the ESP32 SPI peripheral owns that matrix input.
 static bool spiXfer(uint8_t *p, size_t n) {
+  if (sx1276::active) {
+    sx1276::xfer(p, n);
+    return true;
+  }
   SPI.beginTransaction(*spiActive);
   csLow();
   delayMicroseconds(spiSettleUs);
@@ -731,13 +823,24 @@ static uint8_t ccReadReg(uint8_t addr) {
   return b[1];
 }
 
+// The data bytes go in one transfer with no gap. A read with a gap after each byte costs a
+// weak frame on air a bit: see "Weak frames and the RX FIFO read" in docs/PROTOCOL.md. The
+// core takes the bytes to send as 32-bit words, so the buffer is a whole number of words.
 static void ccReadFifo(uint8_t *dst, uint8_t n) {
   if (n > FIFO_SIZE) n = FIFO_SIZE;
-  uint8_t b[1 + FIFO_SIZE];
-  b[0] = CC_RXFIFO | READ_BURST;
-  memset(b + 1, 0, n);
-  spiXfer(b, 1 + n);
-  memcpy(dst, b + 1, n);
+  if (sx1276::active) {
+    for (uint8_t i = 0; i < n; i++) dst[i] = sx1276::rxPop();
+    return;
+  }
+  uint32_t words[FIFO_SIZE / 4] = {0};
+  SPI.beginTransaction(*spiActive);
+  csLow();
+  delayMicroseconds(spiSettleUs);
+  SPI.transfer(CC_RXFIFO | READ_BURST);
+  SPI.transferBytes((const uint8_t *)words, (uint8_t *)words, n);
+  csHigh();
+  SPI.endTransaction();
+  memcpy(dst, words, n);
 }
 
 static void ccWriteFifo(const uint8_t *src, uint8_t n) {
@@ -772,19 +875,23 @@ static void ccEnsureRx() {
 static void manualReset() {
   configured = false;
   spiUseFast(false);
-  csHigh();
-  delayMicroseconds(5);
-  csLow();
-  delayMicroseconds(10);
-  csHigh();
-  delayMicroseconds(45);
-  SPI.beginTransaction(spiSlow);
-  csLow();
-  delayMicroseconds(SPI_SLOW_SETTLE_US);
-  SPI.transfer(CC_SRES);
-  delayMicroseconds(SPI_SLOW_SETTLE_US);
-  csHigh();
-  SPI.endTransaction();
+  if (sx1276::active) {
+    sx1276::reset();
+  } else {
+    csHigh();
+    delayMicroseconds(5);
+    csLow();
+    delayMicroseconds(10);
+    csHigh();
+    delayMicroseconds(45);
+    SPI.beginTransaction(spiSlow);
+    csLow();
+    delayMicroseconds(SPI_SLOW_SETTLE_US);
+    SPI.transfer(CC_SRES);
+    delayMicroseconds(SPI_SLOW_SETTLE_US);
+    csHigh();
+    SPI.endTransaction();
+  }
   // The reset ends when SO goes low, but the SPI peripheral owns MISO. A read
   // back of both registers confirms that the chip took the writes.
   for (uint8_t i = 0; i < GDO_QUIET_TRIES; i++) {
@@ -1068,6 +1175,8 @@ static void rxReset() {
   rx.freqest = 0;
 }
 
+static void beaconNote(const uint8_t *raw, size_t rawLen, uint64_t endUs);
+
 static bool rxAssembling() {
   return rx.pktLen >= 0;
 }
@@ -1137,6 +1246,7 @@ static void rxTake(uint8_t *dst, size_t *len, uint64_t *stampUs, uint8_t *freqes
   memcpy(dst, rx.buf, rx.got);
   if (stampUs != nullptr) *stampUs = stampFromLo(gdo0StampLo.load(std::memory_order_relaxed));
   if (freqest != nullptr) *freqest = rx.freqest;
+  beaconNote(rx.buf, rx.got, stampFromLo(gdo0StampLo.load(std::memory_order_relaxed)));
   rxReset();
 }
 
@@ -1150,7 +1260,7 @@ static bool rxDuePump(uint64_t now) {
     gdoSeenSeq = seq;
     return true;
   }
-  uint32_t tickMs = rxAssembling() ? RX_ASSEMBLE_TICK_MS : RX_HOUSEKEEP_TICK_MS;
+  uint32_t tickMs = rxAssembling() ? rxAssembleTickMs() : RX_HOUSEKEEP_TICK_MS;
   return now - lastPumpUs >= (uint64_t)tickMs * 1000ULL;
 }
 
@@ -1169,7 +1279,7 @@ static bool rxWaitFrame(uint32_t tmoMs, uint8_t *dst, size_t *len, uint64_t *sta
     now = nowUs();
     if (now >= deadline) return false;
     uint64_t left = (deadline - now) / 1000ULL;
-    uint32_t tickMs = rxAssembling() ? RX_ASSEMBLE_TICK_MS : RX_HOUSEKEEP_TICK_MS;
+    uint32_t tickMs = rxAssembling() ? rxAssembleTickMs() : RX_HOUSEKEEP_TICK_MS;
     radioWait(left < tickMs ? (uint32_t)left : tickMs);
     esp_task_wdt_reset();
   }
@@ -1355,6 +1465,77 @@ static void sendStreamFrame(const uint8_t *p, uint8_t n, uint8_t freqest) {
 
 // ------------------------------------------------------------------- CSL anchors
 
+struct Beacon {
+  uint8_t src[8];
+  uint64_t endUs;     // end of the last frame
+  uint32_t periodUs;  // 0 before a second frame
+  uint32_t airUs;
+  uint8_t hits;       // frames that came a whole number of periods after the last, less the others
+  bool valid;
+};
+static Beacon beacons[BEACONS];
+
+// The distance of v to the nearest multiple of period, which is not 0 itself.
+static uint32_t offMultiple(uint64_t v, uint32_t period) {
+  uint64_t k = (v + period / 2) / period;
+  if (k == 0) return UINT32_MAX;
+  uint64_t at = k * period;
+  return (uint32_t)(v > at ? v - at : at - v);
+}
+
+// Learn the period of a broadcast Data frame (dst ffff, extended src) of another node.
+static void beaconNote(const uint8_t *raw, size_t rawLen, uint64_t endUs) {
+  if (!rxCrcOk(raw, rawLen) || rawLen < 18) return;
+  const uint8_t *mac = raw + 1;
+  if ((mac[0] & 0x07) != 0x01 || mac[1] != 0xE8 || mac[3] != 0xFF || mac[4] != 0xFF) return;
+  Beacon *b = &beacons[0];
+  for (uint8_t i = 0; i < BEACONS; i++) {
+    if (beacons[i].valid && memcmp(beacons[i].src, mac + 5, 8) == 0) {
+      b = &beacons[i];
+      break;
+    }
+    if (!beacons[i].valid || (b->valid && beacons[i].endUs < b->endUs)) b = &beacons[i];
+  }
+  uint32_t airUs = airFrameUs(raw[0]);
+  if (!b->valid || memcmp(b->src, mac + 5, 8) != 0) {
+    memset(b, 0, sizeof(*b));
+    memcpy(b->src, mac + 5, 8);
+    b->valid = true;
+  } else {
+    uint64_t gap = endUs > b->endUs ? endUs - b->endUs : 0;
+    if (gap < BEACON_MIN_US) return;  // a repeat of the same broadcast
+    if (b->periodUs > gap + BEACON_MIN_US / 2 && offMultiple(b->periodUs, (uint32_t)gap) <= BEACON_TOL_US) {
+      // The period was learned over a missed frame.
+      b->periodUs = (uint32_t)gap;
+      b->hits = 1;
+    } else if (b->periodUs != 0 && offMultiple(gap, b->periodUs) <= BEACON_TOL_US) {
+      if (b->hits < BEACON_HITS_MAX) b->hits++;
+    } else if (b->hits > 0) {
+      b->hits--;  // another broadcast of the same sender, such as a Router Advertisement
+      return;
+    } else {
+      b->periodUs = gap <= BEACON_MAX_US ? (uint32_t)gap : 0;
+      b->hits = 0;
+    }
+  }
+  b->endUs = endUs;
+  b->airUs = airUs;
+}
+
+// True when a learned beacon is expected on air between fromUs and toUs.
+static bool beaconDue(uint64_t fromUs, uint64_t toUs) {
+  for (uint8_t i = 0; i < BEACONS; i++) {
+    const Beacon *b = &beacons[i];
+    if (!b->valid || b->periodUs == 0 || b->hits < BEACON_TRUST) continue;
+    if (toUs <= b->endUs || fromUs - b->endUs > (uint64_t)b->periodUs * BEACON_MAX_MISSED) continue;
+    // The first beacon that ends after fromUs.
+    uint64_t k = fromUs > b->endUs + BEACON_TOL_US ? (fromUs - BEACON_TOL_US - b->endUs) / b->periodUs : 0;
+    uint64_t end = b->endUs + (k + 1) * b->periodUs;
+    if (end - b->airUs - BEACON_TOL_US < toUs) return true;
+  }
+  return false;
+}
+
 // An anchor has no age limit: only CSL_ANCHOR_MISS_LIMIT misses in a row drop
 // it, as in the commercial bridge. The guard grows with its age instead.
 static int8_t anchorIndex(const uint8_t *shortAddr) {
@@ -1367,7 +1548,7 @@ static int8_t anchorIndex(const uint8_t *shortAddr) {
   return -1;
 }
 
-static void anchorStore(const uint8_t *shortAddr, const uint8_t *ack, uint64_t stampUs) {
+static void anchorStore(const uint8_t *shortAddr, const uint8_t *ack, uint8_t rssi, uint64_t stampUs) {
   uint16_t phase = (uint16_t)ack[21] | ((uint16_t)ack[22] << 8);
   int8_t idx = anchorIndex(shortAddr);
   if (idx < 0) {
@@ -1400,6 +1581,7 @@ static void anchorStore(const uint8_t *shortAddr, const uint8_t *ack, uint64_t s
   a->sampleUs = (stampUs >= back) ? stampUs - back : stampUs + CSL_PERIOD_US - back;
   a->refreshUs = stampUs;
   a->misses = 0;
+  a->rssi = rssi;
   a->valid = true;
 }
 
@@ -1417,6 +1599,14 @@ static int8_t anchorForJob(const CslJob *job) {
   return idx;
 }
 
+// Only for a peer whose last Enhanced ACK came in and was not too strong. After a miss, the next
+// job runs with the AGC.
+static bool ackAtFixedGain(const uint8_t *shortAddr) {
+  int8_t idx = anchorIndex(shortAddr);
+  return idx >= 0 && cslAnchors[idx].misses == 0 &&
+         (int)(int8_t)cslAnchors[idx].rssi <= 2 * (FIXED_GAIN_MAX_DBM + RSSI_OFFSET_DBM);
+}
+
 // Half the wake train around a sample: the base guard plus the clock error that
 // can build up since the last refresh.
 static uint32_t anchorGuardUs(const CslAnchor *a, uint64_t sampleUs) {
@@ -1427,16 +1617,23 @@ static uint32_t anchorGuardUs(const CslAnchor *a, uint64_t sampleUs) {
 
 // The first sample that leaves the whole guard before it. A sample closer than
 // the guard would get a train that starts late, and a peer whose clock drifted
-// early would sample before it: the job waits one more period instead.
+// early would sample before it: the job waits one more period instead. It also waits when a
+// periodic broadcast of another device is due while the device listens.
 static uint64_t anchorNextSample(int8_t idx, uint64_t now, uint32_t *guardUs) {
   const CslAnchor *a = &cslAnchors[idx];
   uint64_t sample = a->sampleUs;
   uint64_t earliest = now + CSL_SAMPLE_GUARD_US;
   if (sample < earliest) sample += ((earliest - sample + CSL_PERIOD_US - 1) / CSL_PERIOD_US) * CSL_PERIOD_US;
   // The guard is below half a period, so this takes at most one more period.
+  uint8_t skips = 0;
   for (;;) {
     uint32_t guard = anchorGuardUs(a, sample);
     if (sample >= now + guard) {
+      if (skips < BEACON_MAX_SKIP && beaconDue(sample - BEACON_BEFORE_US, sample + guard + BEACON_AFTER_US)) {
+        skips++;
+        sample += CSL_PERIOD_US;
+        continue;
+      }
       *guardUs = guard;
       return sample;
     }
@@ -1531,13 +1728,16 @@ static void cslQueueClear() {
   cslInboundHead = cslInboundTail = cslInboundCount = 0;
   // A synchronous CSLTX or a Router Advertisement still owes the host a reply,
   // so only a queued transaction is cancelled here.
-  if (!txn.active || txn.job.kind == JOB_QUEUED) memset(&txn, 0, sizeof(txn));
+  if (!txn.active || txn.job.kind == JOB_QUEUED) {
+    memset(&txn, 0, sizeof(txn));
+    sx1276::fixedGain = false;
+  }
 }
 
 // -------------------------------------------------------------- CSL validation
 
 static bool cslAckValid(const uint8_t *raw, size_t rawLen, const uint8_t *data) {
-  if (rawLen != 32 || raw[0] != 29) return false;
+  if (rawLen != 32 || raw[0] != CSL_ACK_LEN_BYTE) return false;
   const uint8_t *ack = raw + 1;
   if (ack[0] != 0x42 || ack[1] != 0xEE || ack[2] != data[2]) return false;
   if (memcmp(ack + 3, data + 11, 5) || ack[8] != 0xC5 || ack[9] != 0x1B || ack[10] != 0x00) return false;
@@ -1579,6 +1779,23 @@ static void cslStoreInboundForJob(const uint8_t *raw, size_t rawLen, const CslJo
 
 // ------------------------------------------------------------ CSL state machine
 
+// Keep the head of a frame with a failed PHY CRC for the host, up to a limit per window.
+static void cslNoteBadFrame(uint8_t window, const uint8_t *raw, size_t rawLen, uint8_t freqest) {
+  if (badFrameLevel == 0 || rawLen < 4) return;
+  uint8_t *seen = (window == BAD_WINDOW_ACK) ? &txn.badAck : &txn.badFollow;
+  if (*seen >= CSL_BAD_PER_WINDOW) return;
+  (*seen)++;
+  CslBadFrame *bad = &txn.bad[txn.badCount++];
+  memset(bad, 0, sizeof(*bad));
+  bad->window = window;
+  bad->len = raw[0];
+  bad->headLen = min((size_t)CSL_BAD_HEAD, rawLen - 3);
+  memcpy(bad->head, raw + 1, bad->headLen);
+  bad->rssi = raw[rawLen - 2];
+  bad->lqi = raw[rawLen - 1] & ~CRC_OK_BIT;
+  bad->freqest = freqest;
+}
+
 static uint8_t cslWireStatus(uint8_t outcome) {
   if (outcome == OUT_OK) return ST_OK;
   if (outcome == OUT_INPUT) return ST_INPUT;
@@ -1593,6 +1810,10 @@ static uint8_t cslWireStatus(uint8_t outcome) {
 static void cslSetOutcome(uint8_t outcome) {
   txn.outcome = outcome;
   txn.outcomeReady = true;
+  if (sx1276::active) {
+    sx1276::fixedGain = false;
+    sx1276::settleRx();
+  }
 }
 
 static size_t cslAppendFollowBody(uint8_t *out, size_t off, const uint8_t *ack, uint8_t ackLen,
@@ -1646,6 +1867,8 @@ static bool cslPark() {
   done->ackLen = txn.ackLen;
   if (done->ackLen) memcpy(done->ack, txn.ack, done->ackLen);
   done->follow = txn.follow;
+  done->badCount = txn.badCount;
+  memcpy(done->bad, txn.bad, txn.badCount * sizeof(CslBadFrame));
   cslCompleteTail = (uint8_t)((cslCompleteTail + 1) % CSL_COMPLETE_DEPTH);
   cslCompleteCount++;
   return true;
@@ -1694,6 +1917,7 @@ static void cslSendData() {
   }
   // ccSendFrame clears what the wake burst left in the RX FIFO before the Data
   // frame goes out, so the Enhanced ACK lands in an empty FIFO.
+  if (sx1276::active) sx1276::fixedGain = txn.job.kind != JOB_RA && ackAtFixedGain(txn.job.shortAddr);
   bool ok = ccSendFrame(txn.job.data, txn.job.dataLen);
   if (!ok) {
     cslCompleteNow(OUT_TXFAIL);
@@ -1801,7 +2025,10 @@ static void cslStepWake(uint64_t now) {
 
 static void cslStepAck(uint64_t now) {
   if (now >= txn.windowEndUs) {
-    anchorMiss(txn.job.shortAddr);
+    // A bad-CRC frame of the Enhanced ACK length in an anchored train shows that the device
+    // was awake at the predicted sample: the anchor is right and bit errors cost the ACK. A
+    // train with no anchor timing covers a whole period and shows nothing about the anchor.
+    if (!(txn.sawAckLen && txn.anchored)) anchorMiss(txn.job.shortAddr);
     cslCompleteNow(txn.sawInvalid ? OUT_BADACK : OUT_NOACK);
     return;
   }
@@ -1815,7 +2042,11 @@ static void cslStepAck(uint64_t now) {
     // Only a frame that can be a damaged Enhanced ACK turns NOACK into BADACK:
     // a CRC failure or the Enhanced ACK frame control. An uplink of another
     // node says nothing about this Data frame.
-    if (!rxCrcOk(raw, rawLen) || (raw[1] == 0x42 && raw[2] == 0xEE)) txn.sawInvalid = true;
+    bool crcOk = rxCrcOk(raw, rawLen);
+    if (!crcOk) cslNoteBadFrame(BAD_WINDOW_ACK, raw, rawLen, freqest);
+    if (!crcOk || (raw[1] == 0x42 && raw[2] == 0xEE)) txn.sawInvalid = true;
+    // An intact Enhanced ACK that fails the field checks belongs to another exchange.
+    if (!crcOk && raw[0] == CSL_ACK_LEN_BYTE) txn.sawAckLen = true;
     // No auto-ACK in this window: its TX would cover the Enhanced ACK of the
     // target. The other node retransmits an uplink it sees unacknowledged.
     cslStoreInbound(raw, rawLen, nullptr, 0, freqest);
@@ -1826,7 +2057,7 @@ static void cslStepAck(uint64_t now) {
   // A GDO0 edge from before the Data frame is not the edge of this ACK: an
   // anchor placed on it misses by up to a period.
   if (stampUs < txn.windowEndUs - (uint64_t)txn.job.ackTmoMs * 1000ULL) stampUs = nowUs();
-  anchorStore(txn.job.shortAddr, raw + 1, stampUs);
+  anchorStore(txn.job.shortAddr, raw + 1, raw[30], stampUs);
   if ((txn.job.flags & CSL_FLAG_FOLLOW) == 0) {
     cslCompleteNow(OUT_OK);
     return;
@@ -1847,6 +2078,7 @@ static void cslStepFollow(uint64_t now) {
   rxTake(raw, &rawLen, nullptr, &freqest);
   if (!rxCrcOk(raw, rawLen)) {  // a corrupted frame must not take a follow slot
     if (txn.follow.dropped != 0xFF) txn.follow.dropped++;
+    cslNoteBadFrame(BAD_WINDOW_FOLLOW, raw, rawLen, freqest);
     return;
   }
   bool match = cslFollowMatch(raw, rawLen, txn.job.data);
@@ -2070,7 +2302,7 @@ static void streamWindow(uint32_t durMs, uint8_t matchOff, const uint8_t *match,
       continue;
     }
     uint64_t left = (end - now) / 1000ULL;
-    uint32_t tickMs = rxAssembling() ? RX_ASSEMBLE_TICK_MS : RX_HOUSEKEEP_TICK_MS;
+    uint32_t tickMs = rxAssembling() ? rxAssembleTickMs() : RX_HOUSEKEEP_TICK_MS;
     if (left < tickMs) tickMs = (uint32_t)left;
     radioWait(tickMs);
   }
@@ -2254,6 +2486,31 @@ static void cmdQueueEnqueue(const uint8_t *p, uint16_t len) {
 static void cmdQueuePoll() {
   if (cslCompleteCount != 0) {
     CslCompletion *done = &cslComplete[cslCompleteHead];
+    // The records of a job go out before its completion, so the host still knows the job.
+    if (badFrameLevel != 0 && done->badNext < done->badCount) {
+      const CslBadFrame *bad = &done->bad[done->badNext++];
+      respBuf[1] = (uint8_t)(done->id >> 8);
+      respBuf[2] = (uint8_t)done->id;
+      respBuf[3] = bad->window;
+      respBuf[4] = bad->len;
+      if (badFrameLevel == BAD_LEVEL_SHORT) {
+        respBuf[0] = 2;
+        memcpy(respBuf + 5, bad->head, 3);
+        respBuf[8] = bad->rssi;
+        respBuf[9] = bad->lqi;
+        respBuf[10] = bad->freqest;
+        sendResp(ST_OK, respBuf, 11);
+      } else {
+        respBuf[0] = 3;
+        respBuf[5] = bad->headLen;
+        memcpy(respBuf + 6, bad->head, bad->headLen);
+        respBuf[6 + bad->headLen] = bad->rssi;
+        respBuf[7 + bad->headLen] = bad->lqi;
+        respBuf[8 + bad->headLen] = bad->freqest;
+        sendResp(ST_OK, respBuf, 9 + bad->headLen);
+      }
+      return;
+    }
     size_t out = 0;
     respBuf[out++] = 0;
     respBuf[out++] = (uint8_t)(done->id >> 8);
@@ -2319,14 +2576,14 @@ static void cmdQueue(const uint8_t *p, uint16_t len) {
 
 // ------------------------------------------------------------ command execution
 
-// Only PING, GDO and CSLQUEUE run while a transaction is in flight. Everything
+// Only PING, GDO, CSLQUEUE, CONFIGURED, AIRTIME, LBT and BADFRAMES run while a transaction is in flight. Everything
 // else waits for the state machine, so no host strobe lands mid transaction.
 static bool cmdNeedsRadio(uint8_t cmd) {
   return cmd != CMD_PING && cmd != CMD_GDO && cmd != CMD_CSLQUEUE && cmd != CMD_CONFIGURED &&
-         cmd != CMD_AIRTIME && cmd != CMD_LBT;
+         cmd != CMD_AIRTIME && cmd != CMD_LBT && cmd != CMD_BADFRAMES && cmd != CMD_WIFI;
 }
 
-// PING, XFER, GDO, RESET, STROBE, CONFIGURED, AIRTIME and LBT run on a chip with
+// PING, XFER, GDO, RESET, STROBE, CONFIGURED, AIRTIME, LBT and BADFRAMES run on a chip with
 // reset values. An unknown command stays BAD_CMD.
 static bool cmdNeedsConfigured(uint8_t cmd) {
   switch (cmd) {
@@ -2342,6 +2599,10 @@ static bool cmdNeedsConfigured(uint8_t cmd) {
     default: return false;
   }
 }
+
+#include "link_tcp.h"
+#include "wifi_portal.h"
+#include "ota.h"
 
 static void execCommand(CmdMsg *msg) {
   uint8_t *p = msg->payload;
@@ -2391,6 +2652,7 @@ static void execCommand(CmdMsg *msg) {
       lbtOn = false;
       lbtThresholdDbm = LBT_THRESHOLD_DEFAULT_DBM;
       airBudgetMs = 0;
+      badFrameLevel = 0;
       sendResp(ST_OK, nullptr, 0);
       break;
     }
@@ -2508,6 +2770,7 @@ static void execCommand(CmdMsg *msg) {
         break;
       }
       configured = true;
+      ota::accept();
       sendResp(ST_OK, nullptr, 0);
       break;
     }
@@ -2523,6 +2786,41 @@ static void execCommand(CmdMsg *msg) {
       lbtOn = p[0] != 0;
       lbtThresholdDbm = (int8_t)p[1];
       sendResp(ST_OK, p, 2);
+      break;
+    }
+    case CMD_BADFRAMES: {
+      if (len != 1) {
+        sendResp(ST_BAD_LEN, nullptr, 0);
+        break;
+      }
+      if (p[0] > BAD_LEVEL_HEAD) {
+        sendResp(ST_BAD_ARGS, nullptr, 0);
+        break;
+      }
+      badFrameLevel = p[0];
+      sendResp(ST_OK, p, 1);
+      break;
+    }
+    case CMD_WIFI: {
+      // Query: empty. Store: op 1 and the settings, or op 1 alone to clear them. Op 2 opens the
+      // setup page. USB only, so a network host cannot move the bridge to another network or key.
+      if (len != 0) {
+        bool done = msg->usb && ((p[0] == 1 && tcplink::store(p + 1, len - 1)) ||
+                                 (p[0] == 2 && len == 1 && portal::request()));
+        if (!done) {
+          sendResp(ST_BAD_ARGS, nullptr, 0);
+          break;
+        }
+      }
+      uint32_t ip = (uint32_t)WiFi.localIP();
+      uint32_t up = nowMs32() / 1000, heap = esp_get_minimum_free_heap_size();
+      uint8_t out[17] = {(uint8_t)tcplink::cfg.valid, (uint8_t)WiFi.isConnected(), (uint8_t)ip,
+                         (uint8_t)(ip >> 8), (uint8_t)(ip >> 16), (uint8_t)(ip >> 24),
+                         (uint8_t)WiFi.RSSI(), (uint8_t)esp_reset_reason(),
+                         (uint8_t)tcplink::rejoins,
+                         (uint8_t)(up >> 24), (uint8_t)(up >> 16), (uint8_t)(up >> 8), (uint8_t)up,
+                         (uint8_t)(heap >> 24), (uint8_t)(heap >> 16), (uint8_t)(heap >> 8), (uint8_t)heap};
+      sendResp(ST_OK, out, sizeof(out));
       break;
     }
     case CMD_AIRTIME: {
@@ -2548,6 +2846,17 @@ static void execCommand(CmdMsg *msg) {
         out[9 + 2 * k] = (uint8_t)b;
       }
       sendResp(ST_OK, out, sizeof(out));
+      break;
+    }
+    case CMD_FLASH: {
+      // The radio keeps quiet during an update: no queued job starts between two blocks.
+      coordKnown = false;
+      pairClose();
+      cslQueueClear();
+      bool ok = ota::run(p, len);
+      uint8_t out[4] = {(uint8_t)(ota::got >> 24), (uint8_t)(ota::got >> 16), (uint8_t)(ota::got >> 8),
+                        (uint8_t)ota::got};
+      sendResp(ok ? ST_OK : ST_BAD_ARGS, out, sizeof(out));
       break;
     }
     default: sendResp(ST_BAD_CMD, nullptr, 0); break;
@@ -2577,7 +2886,7 @@ static uint32_t radioWaitMs() {
     } else {
       cap = 0;
     }
-    if (rxAssembling() && cap > RX_ASSEMBLE_TICK_MS) cap = RX_ASSEMBLE_TICK_MS;
+    if (rxAssembling() && cap > rxAssembleTickMs()) cap = rxAssembleTickMs();
     return cap;
   }
   if (cslCanSchedule()) {
@@ -2585,14 +2894,16 @@ static uint32_t radioWaitMs() {
       if (cslNeighbors[i].used && cslNeighbors[i].count != 0) return 0;
     }
   }
-  return rxAssembling() ? RX_ASSEMBLE_TICK_MS : RADIO_IDLE_TICK_MS;
+  return rxAssembling() ? rxAssembleTickMs() : RADIO_IDLE_TICK_MS;
 }
 
 static void radioTask(void *) {
   esp_task_wdt_add(nullptr);
   rxReset();  // the chip stays where the reset left it until the host sets it up
+  ota::begin();
   for (;;) {
     esp_task_wdt_reset();
+    ota::poll();
     CmdMsg *msg = nullptr;
     bool have = xQueuePeek(qCmd, &msg, 0) == pdTRUE;
     exclusiveWaiting = have && cmdNeedsRadio(msg->cmd);
@@ -2613,9 +2924,18 @@ static void radioTask(void *) {
 
 // ------------------------------------------------------------------ serial task
 
+// The link the last host spoke on. Replies go back to it.
+static bool linkTcp = false;
+// The last byte of a USB host. It keeps the network out while that host runs the bridge.
+static uint64_t usbByteUs = 0;
+
 // A host that stops reading fills the 2048-byte TX buffer, and a blocking
 // Serial.write there would let the 2 s task watchdog reboot the bridge.
 static void serialWriteAll(const uint8_t *p, size_t n) {
+  if (linkTcp) {
+    tcplink::write(p, n);
+    return;
+  }
   size_t off = 0;
   while (off < n) {
     esp_task_wdt_reset();
@@ -2647,12 +2967,34 @@ static void serialReject(uint8_t status) {
   serialWriteAll(hdr, 4);
 }
 
+// One byte from the link in use, -1 without one. USB wins: the start of a request there ends
+// a TCP session, so a wrong network setting never locks the owner out.
+static int linkRead() {
+  bool idle = nowMs32() - hostRequestMs.load(std::memory_order_relaxed) > HOST_TIMEOUT_MS;
+  int c = Serial.read();
+  if (c >= 0 && (!linkTcp || (uint8_t)c == REQ_MAGIC)) {
+    if (linkTcp) {
+      tcplink::drop();
+      linkTcp = false;
+    }
+    usbByteUs = nowUs();
+    if ((uint8_t)c == REQ_MAGIC) tcplink::usbMs.store(millis() | 1);
+    return c;
+  }
+  bool usbQuiet = usbByteUs == 0 || nowUs() - usbByteUs > (uint64_t)HOST_TIMEOUT_MS * 1000ULL;
+  tcplink::poll(usbQuiet, idle);
+  c = tcplink::read();
+  if (c >= 0) linkTcp = true;
+  else if (linkTcp && !tcplink::authed) linkTcp = false;
+  return c;
+}
+
 // Read one byte, servicing the outbound queue while the host is quiet. Returns
 // -1 once the deadline passes.
 static int serialReadByte(uint64_t deadlineUs) {
   static uint64_t lastNotifyUs = 0;
   for (;;) {
-    int c = Serial.read();
+    int c = linkRead();
     if (c >= 0) {
       hostByteSeq.fetch_add(1, std::memory_order_relaxed);
       // The radio task only needs to know the host spoke, so one wake per
@@ -2717,6 +3059,7 @@ static void serialTask(void *) {
     }
     CmdMsg *msg = cmdAcquire();
     msg->cmd = head[0];
+    msg->usb = !linkTcp;
     msg->len = (uint16_t)len;
     if (len && !serialReadN(msg->payload, len, (uint64_t)SERIAL_REQUEST_MS * 1000ULL)) {
       xQueueSend(qCmdFree, &msg, portMAX_DELAY);
@@ -2768,6 +3111,80 @@ static void wdtInit() {
   if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
 }
 
+// Start SPI on the pins in force.
+static void spiStart() {
+  pinMode(PIN_CS, OUTPUT);
+  csHigh();
+  pinMode(PIN_GDO0, INPUT);
+  pinMode(PIN_GDO2, INPUT);
+  SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);  // MISO owned only by SPI
+  // The weakest drive: the edges of SCK at the default strength cost a weak frame on air a
+  // bit at each FIFO read. See "Weak frames and the RX FIFO read" in docs/PROTOCOL.md.
+  gpio_set_drive_capability((gpio_num_t)PIN_SCK, GPIO_DRIVE_CAP_0);
+  gpio_set_drive_capability((gpio_num_t)PIN_MOSI, GPIO_DRIVE_CAP_0);
+  gpio_set_drive_capability((gpio_num_t)PIN_CS, GPIO_DRIVE_CAP_0);
+}
+
+static void spiStop() {
+  SPI.end();
+  pinMode(PIN_SCK, INPUT);
+  pinMode(PIN_MOSI, INPUT);
+  pinMode(PIN_CS, INPUT);
+}
+
+// Reset the chip on the CC1101 wiring and see whether it took the two registers. An open MISO
+// line cannot return what was written. A CC1101 that is slow to start gets more tries, because
+// the search for an SX1276 uses two of its lines.
+static bool cc1101Present() {
+  for (uint8_t i = 0; i < CC_FIND_TRIES; i++) {
+    if (i != 0) delay(CC_FIND_WAIT_MS);
+    manualReset();
+    if (ccReadReg(CC_IOCFG0) == GDO_CFG_LOW && ccReadReg(CC_IOCFG2) == GDO_CFG_LOW) return true;
+  }
+  return false;
+}
+
+// Look for an SX1276 on the pins of its board. On a CC1101 board these are its CS as SCK and its
+// SCK as CS. The CC1101 then sees one clock edge at most while it is selected, never a byte. Its
+// MOSI is a reset line of the SX1276 board, and only a chip that passed the probe gets a reset.
+static bool sx1276Present() {
+  const int cc[] = {PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS, PIN_GDO0, PIN_GDO2};
+  PIN_SCK = SX_PIN_SCK;
+  PIN_MISO = SX_PIN_MISO;
+  PIN_MOSI = SX_PIN_MOSI;
+  PIN_CS = SX_PIN_CS;
+  PIN_GDO0 = SX_PIN_DIO0;
+  PIN_GDO2 = SX_PIN_DIO1;
+  spiStart();
+  if (sx1276::probe()) {
+    for (int pin : SX_PIN_RESET) {
+      if (!sx1276::resets(pin)) continue;
+      sx1276::active = true;
+      manualReset();
+      return true;
+    }
+  }
+  spiStop();
+  PIN_SCK = cc[0];
+  PIN_MISO = cc[1];
+  PIN_MOSI = cc[2];
+  PIN_CS = cc[3];
+  PIN_GDO0 = cc[4];
+  PIN_GDO2 = cc[5];
+  return false;
+}
+
+// Find the radio. A board that answers as neither stays on the CC1101 wiring, and the host
+// reports the fault.
+static void radioStart() {
+  spiStart();
+  if (cc1101Present()) return;
+  spiStop();
+  if (sx1276Present()) return;
+  spiStart();
+  manualReset();
+}
+
 void setup() {
   Serial.setRxBufferSize(SERIAL_RX_BUF);
   Serial.setTxBufferSize(SERIAL_TX_BUF);
@@ -2776,12 +3193,7 @@ void setup() {
   Serial.setClockSource(UART_CLK_SRC_APB);
   Serial.begin(SERIAL_BAUD);
 
-  pinMode(PIN_CS, OUTPUT);
-  csHigh();
-  pinMode(PIN_GDO0, INPUT);
-  pinMode(PIN_GDO2, INPUT);
-  SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);  // MISO owned only by SPI
-  manualReset();
+  radioStart();
 
   cslPoolInit();
   cslQueueClear();
@@ -2789,6 +3201,8 @@ void setup() {
   mbedtls_aes_init(&pairWin.aes);
   wdtInit();
   queuesInit();
+  tcplink::begin();
+  portal::begin();
 
   xTaskCreatePinnedToCore(radioTask, "radio", RADIO_STACK, nullptr, RADIO_PRIO, &radioTaskHandle,
                           RADIO_CORE);
@@ -2800,5 +3214,6 @@ void setup() {
 }
 
 void loop() {
-  vTaskDelay(pdMS_TO_TICKS(1000));
+  portal::pollButton();
+  vTaskDelay(pdMS_TO_TICKS(100));
 }

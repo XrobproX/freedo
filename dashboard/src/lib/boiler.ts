@@ -52,6 +52,34 @@ export function boilerFaults(boiler: Pick<Boiler, 'Fault' | 'FaultCodes'> | null
 	return boiler.Fault ? { state: 'fault', codes: boiler.FaultCodes ?? [] } : { state: 'none', codes: [] };
 }
 
+export interface BoilerFaultAlert {
+	codes: number[];
+	diagnosticCode: number | null;
+}
+
+/** The boiler fault of /api/boiler with its diagnostic code, null while there is none. */
+export function boilerFaultAlert(boiler: Pick<Boiler, 'Fault' | 'FaultCodes' | 'DiagnosticCode'> | null): BoilerFaultAlert | null {
+	if (!boiler?.Fault) return null;
+	return { codes: boiler.FaultCodes ?? [], diagnosticCode: boiler.DiagnosticCode ?? null };
+}
+
+/** The boiler data does not update while a circuit demands heat: the boiler is silent or frozen. */
+export function boilerDataStale(boiler: Pick<Boiler, 'DataStale'> | null): boolean {
+	return boiler?.DataStale === true;
+}
+
+/** The Unix time of a report time of the daemon. Null before a report, and with an older daemon that sends no time. */
+export function reportUnix(at: string | null | undefined): number | null {
+	const ms = at ? Date.parse(at) : Number.NaN;
+	return Number.isNaN(ms) ? null : ms / 1000;
+}
+
+/** "Boiler fault: 10, 12 (diagnostic code 77)". The caller gives the translated words. */
+export function boilerFaultLine(alert: BoilerFaultAlert, title: string, diagnostic: (code: number) => string): string {
+	const codes = alert.codes.length > 0 ? `: ${alert.codes.join(', ')}` : '';
+	return `${title}${codes}${alert.diagnosticCode === null ? '' : ` (${diagnostic(alert.diagnosticCode)})`}`;
+}
+
 /**
  * The outdoor temperature. Many boilers have no outdoor sensor on OpenTherm, so the reading that
  * Home Assistant gives the daemon stands in for it while it is fresh.

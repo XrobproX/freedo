@@ -18,11 +18,12 @@
 	import { act } from './actions.ts';
 	import DebugStats from './DebugStats.svelte';
 	import { alertKeys, conditionText } from './describe.ts';
-	import type { DeviceRow } from './devices.ts';
+	import { deviceState, type DeviceRow } from './devices.ts';
 	import { fmt, t } from './i18n.svelte.ts';
+	import InterfaceModule from './InterfaceModule.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
 	import { api } from './session.ts';
-	import { zoneName } from './zones.ts';
+	import { zoneName, type AlertKey } from './zones.ts';
 
 	interface Props {
 		devices: DeviceRow[];
@@ -36,17 +37,28 @@
 
 	let { devices, room, compact = false, settings }: Props = $props();
 
-	const kindIcon = (kind: string): IconName => (kind === 'thermostat' ? 'thermostat' : kind === 'valve' ? 'valve' : 'devices');
+	const kindIcon = (kind: string): IconName => (kind === 'thermostat' || kind === 'sensor' ? 'thermostat' : kind === 'valve' ? 'valve' : 'devices');
+
+	/** The text of an alert. The lost heat demand names its rooms. */
+	function alertText(device: DeviceRow, alert: AlertKey): string {
+		if (alert === 'heatDemandLost' && device.lostRooms.length > 0) {
+			return t('alert.heatDemandLost.rooms', { rooms: device.lostRooms.join(', ') });
+		}
+		return t(alertKeys[alert]);
+	}
 
 	type Tone = 'idle' | 'offline' | 'warning' | 'fault';
 
-	/** The one state a closed row shows: offline first, then a fault, then a warning. */
+	const weakLinkText = (link: NonNullable<DeviceRow['weakLink']>) => t('devices.weakLink', { acked: link.txAcked, sent: link.tx });
+
+	/** The text and the tone of the one state a closed row shows. */
 	function status(device: DeviceRow): { tone: Tone; text: string } {
-		if (device.offline) return { tone: 'offline', text: t('devices.offline') };
-		if (device.faults.length > 0) return { tone: 'fault', text: conditionText(device.faults[0]!) };
-		const alert = device.alerts.find((a) => a !== 'deviceOffline');
-		if (alert) return { tone: alert === 'deviceFault' ? 'fault' : 'warning', text: t(alertKeys[alert]) };
-		if (device.warnings.length > 0) return { tone: 'warning', text: conditionText(device.warnings[0]!) };
+		const state = deviceState(device);
+		if (state.kind === 'offline') return { tone: 'offline', text: t('devices.offline') };
+		if (state.kind === 'fault') return { tone: 'fault', text: conditionText(state.name) };
+		if (state.kind === 'alert') return { tone: state.alert === 'deviceFault' ? 'fault' : 'warning', text: alertText(device, state.alert) };
+		if (state.kind === 'weakLink') return { tone: 'warning', text: weakLinkText(state) };
+		if (state.kind === 'warning') return { tone: 'warning', text: conditionText(state.name) };
 		const others = device.zones.filter((z) => z.number !== room);
 		if (room !== undefined && others.length > 0) {
 			return { tone: 'idle', text: t('devices.alsoIn', { rooms: others.map((z) => zoneName(z, t('zone.hotWaterName'))).join(', ') }) };
@@ -59,8 +71,9 @@
 		const all = [
 			...device.faults.map((f) => ({ tone: 'fault' as Tone, text: conditionText(f) })),
 			...device.warnings.map((w) => ({ tone: 'warning' as Tone, text: conditionText(w) })),
+			...(device.weakLink && !device.offline ? [{ tone: 'warning' as Tone, text: weakLinkText(device.weakLink) }] : []),
 			// The status line names an unreachable device already.
-			...device.alerts.filter((a) => a !== 'deviceOffline').map((a) => ({ tone: 'warning' as Tone, text: t(alertKeys[a]) }))
+			...device.alerts.filter((a) => a !== 'deviceOffline').map((a) => ({ tone: 'warning' as Tone, text: alertText(device, a) }))
 		];
 		const shown = status(device).text;
 		return all.filter((issue, i) => issue.text !== shown && all.findIndex((other) => other.text === issue.text) === i);
@@ -174,6 +187,8 @@
 
 						{#if device.kind === 'valve'}
 							<DebugStats short={device.short} />
+						{:else if device.kind === 'thermostat'}
+							<InterfaceModule short={device.short} />
 						{/if}
 
 						{#if device.childLock !== null}

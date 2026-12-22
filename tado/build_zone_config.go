@@ -106,7 +106,7 @@ func BuildZoneConfigDocument(in *Install, zone int) (*ZoneConfigDocument, error)
 
 	if z.Kind == ZoneHeating {
 		pid := in.Options.ZonePID(zone)
-		if z.Circuit != nil { // a zone with no circuit omits 6060 and the heat source: not verified on air
+		if z.Circuit != nil { // a zone with no circuit omits 6060 and the heat source
 			tls = append(tls, TLV{Tag: zoneConfigTagCircuit, Val: []byte{byte(*z.Circuit)}})
 		}
 		tls = append(tls,
@@ -132,13 +132,15 @@ func BuildZoneConfigDocument(in *Install, zone int) (*ZoneConfigDocument, error)
 }
 
 // zoneConfigOwner names the endpoint the document publishes as the zone owner.
-// The elected demand reporter takes it; a zone that elects none falls back to
-// the measuring device, then to the first member, so the document still builds.
+// The elected device takes it (Install.ElectedDevice), so the holder of 015e bit
+// 3 and the owner in 63a0 and 6040 are the same. A zone the coordinator owns
+// elects none and falls back to the measuring device, then to the first member,
+// so the document still builds.
 func zoneConfigOwner(in *Install, z *Zone, members []*Device) *Device {
 	if z.Kind == ZoneHotWater {
 		return members[0]
 	}
-	if d, err := in.DemandReporter(z.Number); err == nil {
+	if d, err := in.ElectedDevice(z.Number); err == nil {
 		return d
 	}
 	if d, err := in.MeasuringDevice(z.Number); err == nil {

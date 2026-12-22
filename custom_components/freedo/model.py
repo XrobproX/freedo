@@ -19,6 +19,7 @@ KIND_HOT_WATER = "hotwater"
 KIND_BRIDGE = "bridge"
 KIND_VALVE = "valve"
 KIND_THERMOSTAT = "thermostat"
+KIND_SENSOR = "sensor"
 
 # The values of GET /api/nodes Display.orientation that a write accepts.
 ORIENTATIONS = ("horizontal", "vertical")
@@ -56,6 +57,24 @@ OVERLAY_END_DEFAULT_SEC = 3600
 # until_auto_change ends at the next program block or the next home or away
 # change, the tado app rule "until the next automatic change".
 ZONE_OVERLAY_RULES = (*OVERLAY_END_RULES, "until_auto_change")
+# The shortest timer the options accept, as the dashboard does.
+OVERLAY_END_MIN_SEC = 60
+
+
+def setpoint_end_rule(rule: Any, seconds: Any) -> tuple[str, int | None]:
+    """The end rule and timer length of a room temperature set by a standard
+    climate action, from the stored options. No option, or a rule the daemon
+    does not know, keeps manual. A timer with no valid length takes
+    OVERLAY_END_DEFAULT_SEC."""
+    if rule not in ZONE_OVERLAY_RULES:
+        return "manual", None
+    if rule != "timer":
+        return rule, None
+    if not isinstance(seconds, int) or not OVERLAY_END_MIN_SEC <= seconds <= OVERLAY_END_MAX_SEC:
+        return "timer", OVERLAY_END_DEFAULT_SEC
+    return "timer", seconds
+
+
 # The daemon bounds the open window detection time at 16 bits of seconds.
 OPEN_WINDOW_MAX_SEC = 0xFFFF
 
@@ -149,6 +168,9 @@ class FreedoData:
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     # GET /api/health "devices": by short address.
     devices: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # GET /api/health "alerts": the alert names of each device by short address,
+    # with the zone numbers some of them name.
+    health_alerts: dict[str, dict[str, Any]] = field(default_factory=dict)
     # GET /api/health "zoneFallback": active fallbacks by zone number.
     fallback: dict[int, dict[str, Any]] = field(default_factory=dict)
     # GET /api/install/devices devices[]: the declared devices by short address.
@@ -252,6 +274,9 @@ def parse(
     for dev in health.get("devices") or []:
         if dev.get("short"):
             data.devices[dev["short"]] = dict(dev)
+    for entry in health.get("alerts") or []:
+        if entry.get("short"):
+            data.health_alerts[entry["short"]] = dict(entry)
     for fb in health.get("zoneFallback") or []:
         data.fallback[int(fb["zone"])] = dict(fb)
     return data
@@ -475,25 +500,43 @@ def boiler_fault_codes(data: FreedoData) -> list[int] | None:
     return [int(code) for code in codes] if isinstance(codes, list) else None
 
 
+def boiler_diagnostic_code(data: FreedoData) -> int | None:
+    """GET /api/boiler DiagnosticCode: the diagnostic code of the last report of
+    the boiler, None when it holds none. It is a number of the boiler maker."""
+    code = data.boiler.get("DiagnosticCode")
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
+
+
+def boiler_data_stale(data: FreedoData) -> bool | None:
+    """GET /api/boiler DataStale: the boiler data does not update while a
+    circuit demands heat. None for a daemon that does not send the flag."""
+    stale = data.boiler.get("DataStale")
+    return stale if isinstance(stale, bool) else None
+
+
 # The alerts the integration announces, in the order of ALERTS.
 ALERT_LOW_BATTERY = "low_battery"
 ALERT_DEVICE_FAULT = "device_fault"
 ALERT_VALVE_WARNING = "valve_warning"
 ALERT_DEVICE_OFFLINE = "device_offline"
 ALERT_BOILER_FAULT = "boiler_fault"
+ALERT_HEAT_DEMAND_LOST = "heat_demand_lost"
 ALERTS = (
     ALERT_LOW_BATTERY,
     ALERT_DEVICE_FAULT,
     ALERT_VALVE_WARNING,
     ALERT_DEVICE_OFFLINE,
     ALERT_BOILER_FAULT,
+    ALERT_HEAT_DEMAND_LOST,
 )
 
 
 def active_alerts(data: FreedoData) -> dict[tuple[str, str], dict[str, Any]]:
     """The alerts that hold now, by (alert, short address); the boiler fault
     has no address. Each value names the room and the device, and lists the
-    details: the fault names, the warning names or the boiler codes."""
+    details: the fault names, the warning names, the boiler codes or the rooms
+    that a thermostat lost the heat demand of. The diagnostic code of the boiler
+    is the last detail, as "diagnostic <code>"."""
     out: dict[tuple[str, str], dict[str, Any]] = {}
     rooms = device_zones(data)
     for short, dev in data.devices.items():
@@ -514,18 +557,40 @@ def active_alerts(data: FreedoData) -> dict[tuple[str, str], dict[str, Any]]:
         ):
             if dev.get(field):
                 out[(alert, short)] = {**where, "details": list(dev.get(details) or []) if details else []}
-    if boiler_fault(data):
-        out[(ALERT_BOILER_FAULT, "")] = {
-            "room": None, "device": None,
-            "details": [str(code) for code in boiler_fault_codes(data) or []],
+    for short, entry in data.health_alerts.items():
+        if "heatDemandLost" not in (entry.get("alerts") or []):
+            continue
+        zone = data.zones.get(rooms.get(short, -1))
+        serial = entry.get("device") or short
+        label = entry.get("label")
+        out[(ALERT_HEAT_DEMAND_LOST, short)] = {
+            "room": zone.name if zone else None,
+            "device": f"{label} ({serial})" if label else serial,
+            "details": [
+                data.zones[n].name if n in data.zones else str(n) for n in entry.get("zones") or []
+            ],
         }
+    # The daemon keeps the last Fault of the thermostat also with no_boiler on.
+    if boiler_fault(data) and not no_boiler(data):
+        details = [str(code) for code in boiler_fault_codes(data) or []]
+        diagnostic = boiler_diagnostic_code(data)
+        if diagnostic is not None:
+            details.append(f"diagnostic {diagnostic}")
+        out[(ALERT_BOILER_FAULT, "")] = {"room": None, "device": None, "details": details}
     return out
+
+
+def no_boiler(data: FreedoData) -> bool:
+    """GET /api/install no_boiler: the plant has no boiler connection, so the
+    integration builds no boiler, flow limit or fuel entity."""
+    return data.settings.get("no_boiler") is True
 
 
 def installation_structure(data: FreedoData) -> tuple:
     """What the entities and the devices of the integration are built from: the
-    rooms with their members, and the devices with their names. A change of it
-    needs the entities built again."""
+    rooms with their members, the devices with their names, and whether the
+    plant has a boiler connection. A change of it needs the entities built
+    again."""
     return (
         tuple(sorted((z.number, z.kind, z.members) for z in data.zones.values())),
         tuple(
@@ -534,6 +599,7 @@ def installation_structure(data: FreedoData) -> tuple:
                 for short, dev in data.devices.items()
             )
         ),
+        no_boiler(data),
     )
 
 

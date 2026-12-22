@@ -507,13 +507,56 @@ func (s *stateStore) SetActivePreset(ctx context.Context, id int64) error {
 	return err
 }
 
+// RoomOrder returns the stored dashboard order, or an empty order when none is saved.
+func (s *stateStore) RoomOrder(ctx context.Context) ([]int, error) {
+	order, _, err := roomOrderFrom(ctx, s.db)
+	return order, err
+}
+
+func roomOrderFrom(ctx context.Context, q querier) ([]int, bool, error) {
+	var raw string
+	if err := q.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'dashboard_room_order'`).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return []int{}, false, nil
+		}
+		return nil, false, err
+	}
+	var order []int
+	if err := json.Unmarshal([]byte(raw), &order); err != nil {
+		return nil, true, fmt.Errorf("dashboard room order: %w", err)
+	}
+	if order == nil {
+		return []int{}, true, nil
+	}
+	return order, true, nil
+}
+
+// SaveRoomOrder stores the dashboard order without touching installation or desired state.
+func (s *stateStore) SaveRoomOrder(ctx context.Context, order []int) error {
+	return saveRoomOrder(ctx, s.db, order)
+}
+
+func saveRoomOrder(ctx context.Context, q querier, order []int) error {
+	body, err := json.Marshal(order)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES ('dashboard_room_order', ?)`, string(body))
+	return err
+}
+
 // SetZoneProgram stores the home or away program of zone in preset.
 func (s *stateStore) SetZoneProgram(ctx context.Context, preset int64, zone int, away bool, programs []tado.ScheduleProgram) error {
+	return writeZoneProgram(ctx, s.db, preset, zone, away, programs)
+}
+
+func writeZoneProgram(ctx context.Context, q querier, preset int64, zone int, away bool, programs []tado.ScheduleProgram) error {
 	mode := "home"
 	if away {
 		mode = "away"
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err := q.ExecContext(ctx,
 		`INSERT OR REPLACE INTO zone_program (preset, zone, mode, body) VALUES (?, ?, ?, ?)`,
 		preset, zone, mode, blob(tado.EncodeSchedulePrograms(programs)))
 	return err
@@ -756,6 +799,23 @@ func (s *stateStore) SetFlowAdapt(ctx context.Context, stored map[int]storedFlow
 	return err
 }
 
+// OutdoorHours returns the window of the outdoor mean, see outdoor_mean.go.
+func (s *stateStore) OutdoorHours(ctx context.Context) ([]outdoorHour, error) {
+	var stored []outdoorHour
+	err := s.metaJSON(ctx, "outdoor_hours", &stored)
+	return stored, err
+}
+
+// SetOutdoorHours replaces the stored window of the outdoor mean.
+func (s *stateStore) SetOutdoorHours(ctx context.Context, stored []outdoorHour) error {
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('outdoor_hours', ?)`, string(raw))
+	return err
+}
+
 // ShiftRelease returns the shifts, per zone in centi-degrees, that the store
 // migration left to release (install.ShiftReleaseKey).
 func (s *stateStore) ShiftRelease(ctx context.Context) (map[int]int, error) {
@@ -803,6 +863,24 @@ func (s *stateStore) SetZoneObservers(ctx context.Context, stored []storedZoneOb
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('zone_observers', ?)`, string(raw))
+	return err
+}
+
+// ObserverReboots returns the time in Unix milliseconds of the last automatic
+// reboot of each device, by wire EUI hex, see heat_demand_alert.go.
+func (s *stateStore) ObserverReboots(ctx context.Context) (map[string]int64, error) {
+	var stored map[string]int64
+	err := s.metaJSON(ctx, "observer_reboots", &stored)
+	return stored, err
+}
+
+// SetObserverReboots replaces the stored reboot times.
+func (s *stateStore) SetObserverReboots(ctx context.Context, stored map[string]int64) error {
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('observer_reboots', ?)`, string(raw))
 	return err
 }
 

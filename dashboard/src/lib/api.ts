@@ -1,4 +1,6 @@
+import type { BridgeLink, Network } from './esp32.ts';
 import type {
+	BridgeFirmware,
 	Boiler,
 	Calibration,
 	BoilerPatch,
@@ -17,6 +19,8 @@ import type {
 	InstallDevice,
 	InstallInfo,
 	InstallZone,
+	InterfaceModule,
+	InterfaceModuleState,
 	NodeView,
 	PidSuggestion,
 	PairWindow,
@@ -73,7 +77,7 @@ export interface Command extends Queued {
  * API calls are relative to the document, so the same build works at the root of
  * the daemon and under a prefix such as the Home Assistant ingress path.
  */
-function transport(options: ClientOptions) {
+export function transport(options: ClientOptions) {
 	const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
 	const timeoutMs = options.timeoutMs ?? 15_000;
 
@@ -143,6 +147,8 @@ export function createClient(options: ClientOptions = {}) {
 			}
 		},
 		zones: () => request<Zones>('GET', 'zones'),
+		roomOrder: () => request<{ rooms: number[] }>('GET', 'room-order'),
+		setRoomOrder: (rooms: number[]) => request<{ rooms: number[] }>('PUT', 'room-order', { rooms }),
 		nodes: () => request<NodeView[]>('GET', 'nodes'),
 		home: () => request<Home>('GET', 'home'),
 		boiler: () => request<Boiler>('GET', 'boiler'),
@@ -218,6 +224,8 @@ export function createClient(options: ClientOptions = {}) {
 		readDebugStats: (device: string, f: DebugStatsFn) =>
 			request<Queued>('POST', 'nodes/' + encodeURIComponent(device) + '/dbg/stats?f=' + f, {}),
 
+		/** The firmware of the radio bridge, and the one that comes with freedo. */
+		bridgeFirmware: () => request<BridgeFirmware>('GET', 'bridge/firmware'),
 		// The installation and the pairing.
 		installInfo: () => request<InstallInfo>('GET', 'install'),
 		/** An IANA name such as Europe/Rome. */
@@ -225,11 +233,13 @@ export function createClient(options: ClientOptions = {}) {
 		/** The boiler and flow limit options alone. The daemon checks them as PATCH /api/install does. */
 		setBoiler: (patch: BoilerPatch) => request<{ rev: number; install: InstallInfo }>('PUT', 'install/boiler', patch),
 		installDevices: async () => (await request<{ devices: InstallDevice[] }>('GET', 'install/devices')).devices,
-		createDevice: (body: { eui: string; kind: 'valve' | 'thermostat'; label: string }) =>
+		createDevice: (body: { eui: string; kind: 'valve' | 'thermostat' | 'sensor'; label: string }) =>
 			request<{ device: InstallDevice }>('POST', 'install/devices', body),
 		/** The one zone number a device answers to. Null removes the claim. */
 		claimZone: (ref: string, zoneNumber: number | null) =>
 			request<{ device: InstallDevice }>('PUT', device(ref) + '/zone', { zone: zoneNumber }),
+		/** The interface module id of a wall thermostat, its boiler bus family, and the ids the daemon accepts. */
+		interfaceModule: (ref: string) => request<InterfaceModule>('GET', device(ref) + '/interface_module'),
 		/** What a delete of the device changes. */
 		removal: (ref: string) => request<Removal>('GET', device(ref) + '/removal'),
 		/** force releases the zone memberships of the device. It never releases a heat source. */
@@ -276,6 +286,42 @@ export type Client = ReturnType<typeof createClient>;
  */
 export function recalibrate(options: ClientOptions = {}): Promise<Calibration> {
 	return transport(options).request<Calibration>('POST', 'radio/calibrate');
+}
+
+/**
+ * Writes the firmware that comes with freedo to the radio bridge. The daemon restarts and the radio is
+ * off until the update ends. With wifi the bridge also moves from USB to that network, and the add-on
+ * restarts on the new link. Not a method of the client, like recalibrate.
+ */
+export function updateBridge(options: ClientOptions = {}, wifi?: Network): Promise<BridgeFirmware> {
+	return transport(options).request<BridgeFirmware>('POST', 'bridge/firmware', wifi && { wifi });
+}
+
+/**
+ * Moves the add-on to the Wi-Fi link of a bridge. The daemon first checks that it reaches the bridge,
+ * and the add-on restarts after it. Not a method of the client, like recalibrate.
+ */
+export function linkBridge(link: BridgeLink, options: ClientOptions = {}): Promise<{ address: string; restart: boolean }> {
+	return transport({ timeoutMs: 60_000, ...options }).request('POST', 'bridge/link', link);
+}
+
+/**
+ * Sets the interface module id of a wall thermostat that lost it. It is not a method of the client: a
+ * wrong id stops the boiler interface, so under Home Assistant ingress the daemon serves it to an
+ * administrator only, and elsewhere it needs the token. A thermostat that holds an id takes a new one
+ * only when current names the held id. The answer has no list of known ids: read the GET for that.
+ */
+export function setInterfaceModule(
+	ref: string,
+	module: number | null,
+	options: ClientOptions = {},
+	current?: number
+): Promise<InterfaceModuleState> {
+	return transport(options).request<InterfaceModuleState>(
+		'PUT',
+		'install/devices/' + encodeURIComponent(ref) + '/interface_module',
+		current === undefined ? { module } : { module, current }
+	);
 }
 
 /** timer carries durationSec; the other rules carry none. */

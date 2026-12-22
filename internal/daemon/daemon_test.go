@@ -3,6 +3,7 @@ package daemon
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -695,7 +696,7 @@ func TestDaemonNoAutoQueueCLI(t *testing.T) {
 
 	args := []string{
 		"--config", config, "--replay", replay, "--state", state, "--unhandled", unhandled, "--addr", addr,
-		"--no-auto-queue", "--duration", "500ms",
+		"--no-auto-queue", "--duration", "2s",
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonNoAutoQueueCLI$")
 	cmd.Env = append(os.Environ(), daemonNoAutoQueueHelper+"=1", "FREEDO_TEST_DAEMON_ARGS="+strings.Join(args, "\n"))
@@ -705,9 +706,12 @@ func TestDaemonNoAutoQueueCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The child stops itself 2 s after it serves, and a loaded host needs far
+	// more than 1 s to start it, so the deadline runs from the start of the child
+	// and the poll gives each request time to answer.
 	seenFrame := false
-	deadline := time.Now().Add(time.Second)
-	client := &http.Client{Timeout: 20 * time.Millisecond}
+	deadline := time.Now().Add(10 * time.Second)
+	client := &http.Client{Timeout: 500 * time.Millisecond}
 	for time.Now().Before(deadline) {
 		var stats statsResp
 		resp, err := client.Get("http://" + addr + "/api/stats")
@@ -793,7 +797,7 @@ func TestDaemonRelaysZoneTrafficWithoutFanOutCLI(t *testing.T) {
 
 	args := []string{
 		"--config", config, "--replay", replay, "--state", state, "--unhandled", unhandled, "--addr", addr,
-		"--duration", "500ms",
+		"--duration", "2s",
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonRelaysZoneTrafficWithoutFanOutCLI$")
 	cmd.Env = append(os.Environ(), daemonZoneFanOutHelper+"=1", "FREEDO_TEST_DAEMON_ARGS="+strings.Join(args, "\n"))
@@ -803,9 +807,12 @@ func TestDaemonRelaysZoneTrafficWithoutFanOutCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The child stops itself 2 s after it serves, and a loaded host needs far
+	// more than 1 s to start it, so the deadline runs from the start of the child
+	// and the poll gives each request time to answer.
 	seenFrames := false
-	deadline := time.Now().Add(time.Second)
-	client := &http.Client{Timeout: 20 * time.Millisecond}
+	deadline := time.Now().Add(10 * time.Second)
+	client := &http.Client{Timeout: 500 * time.Millisecond}
 	for time.Now().Before(deadline) {
 		var stats statsResp
 		resp, err := client.Get("http://" + addr + "/api/stats")
@@ -1361,6 +1368,7 @@ func TestDaemonMemActiveGetValidatesQuery(t *testing.T) {
 		"adr=0x20007b40&len=16",
 		"adr=20007b40&len=0",
 		"adr=20007b40&len=256",
+		"adr=20007b40&len=135",
 		"adr=20007b40&len=16&refresh=0",
 		"adr=20007b40&len=16&other=1",
 		"adr=80000&len=1",
@@ -1376,6 +1384,25 @@ func TestDaemonMemActiveGetValidatesQuery(t *testing.T) {
 		}
 		if code := getJSON(t, url+"/api/nodes/0a06/dbg/mem?"+query, &response); code != http.StatusBadRequest || response.Error == "" {
 			t.Fatalf("query %q: got %d %+v", query, code, response)
+		}
+	}
+}
+
+// TestDebugMemoryReadStaysInsideTheDeviceBuffer: the device copies len bytes
+// into a 134-byte response buffer with no check, so the query takes 134 at
+// most.
+func TestDebugMemoryReadStaysInsideTheDeviceBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		length string
+		ok     bool
+	}{{"1", true}, {"134", true}, {"135", false}, {"255", false}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/nodes/0a06/dbg/mem?adr=20007b40&len="+tc.length, nil)
+		query, _, err := debugMemoryQuery(req)
+		if (err == nil) != tc.ok {
+			t.Errorf("len=%s: err=%v, want ok=%t", tc.length, err, tc.ok)
+		}
+		if tc.ok && (len(query) != 2 || query[1] != "len="+tc.length) {
+			t.Errorf("len=%s: query=%v", tc.length, query)
 		}
 	}
 }
@@ -4364,8 +4391,8 @@ func TestFormatCSLFollowReportsCoAPCorrelationWithoutToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := formatCSLFollow(actions[0], defaultInstall.NetworkKey(), follow.Bytes())
-	for _, want := range []string{"request=z/s?id=10", "code=2.05", "mid-match=true", "token-match=true", "tlv=62a0=01"} {
+	got := formatCSLFollow(actions[0], defaultInstall, follow.Bytes())
+	for _, want := range []string{"request=z/s?id=10", "code=2.05", "mid-match=true", "token-match=true", "tlv=62a0=01", "src=" + cmp.Or(device.Label, device.Serial)} {
 		if !strings.Contains(got, want) {
 			t.Errorf("follow=%q missing %q", got, want)
 		}
@@ -4373,11 +4400,21 @@ func TestFormatCSLFollowReportsCoAPCorrelationWithoutToken(t *testing.T) {
 	if strings.Contains(got, hex.EncodeToString(request.Token)) {
 		t.Fatalf("follow log exposed token: %q", got)
 	}
-	nonCoAP := formatCSLFollow(actions[0], defaultInstall.NetworkKey(), tado.BuildEnhAck(requestData.Seq, defaultInstall.CoordinatorEUI(), device.WireEUI(), 0))
-	if !strings.Contains(nonCoAP, "non-coap class=EnhACK") {
+	if !strings.HasSuffix(got, " src="+cmp.Or(device.Label, device.Serial)) {
+		t.Errorf("follow=%q, want the source last, after the existing fields", got)
+	}
+	other, err := tado.BuildData(defaultInstall.NetworkKey(), 0x73, defaultInstall.CoordinatorEUI(), []byte{0x11, 0x22, 0x33, 0x44, 0x55}, tado.WrapAppPayload(ack, 702, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := formatCSLFollow(actions[0], defaultInstall, other.Bytes()); !strings.Contains(got, "mid-match=true") || !strings.HasSuffix(got, " src=2211") {
+		t.Errorf("follow=%q, want the short address of a source outside the installation", got)
+	}
+	nonCoAP := formatCSLFollow(actions[0], defaultInstall, tado.BuildEnhAck(requestData.Seq, defaultInstall.CoordinatorEUI(), device.WireEUI(), 0))
+	if !strings.Contains(nonCoAP, "non-coap class=EnhACK") || !strings.HasSuffix(nonCoAP, " src="+cmp.Or(device.Label, device.Serial)) {
 		t.Fatalf("non-CoAP follow=%q", nonCoAP)
 	}
-	malformed := formatCSLFollow(actions[0], defaultInstall.NetworkKey(), []byte{0x69, 0xec})
+	malformed := formatCSLFollow(actions[0], defaultInstall, []byte{0x69, 0xec})
 	if !strings.Contains(malformed, "non-coap parse=") {
 		t.Fatalf("malformed follow=%q", malformed)
 	}
@@ -5134,11 +5171,8 @@ func TestDaemonShutdownSavePersistsAcrossTheCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The child stops itself on this timer: it is the stop signal of this test.
-	const childRun = 2 * time.Second
 	args := []string{
-		"--config", config, "--state", state, "--unhandled", unhandled, "--addr", addr,
-		"--duration", childRun.String(), "--debug-api",
+		"--config", config, "--state", state, "--unhandled", unhandled, "--addr", addr, "--debug-api",
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonShutdownSavePersistsAcrossTheCLI$")
 	cmd.Env = append(os.Environ(), daemonStateHelper+"=1", "FREEDO_TEST_DAEMON_ARGS="+strings.Join(args, "\n"))
@@ -5152,19 +5186,33 @@ func TestDaemonShutdownSavePersistsAcrossTheCLI(t *testing.T) {
 		Queued bool   `json:"queued"`
 		Error  string `json:"error"`
 	}
-	// serving is when the API first answers, which is also when Main arms the
-	// --duration timer: the deadlines below measure the stop, not the child boot.
-	var serving time.Time
+	// The boot of the child is not under test, so its deadline is generous: a
+	// loaded machine starts the child late.
 	mutated := false
-	deadline := time.Now().Add(5 * time.Second)
-	client := &http.Client{Timeout: 100 * time.Millisecond}
+	deadline := time.Now().Add(60 * time.Second)
+	// A pooled connection is a trap here: when a request starts a dial and an idle
+	// connection frees up first, the transport keeps the new connection unused.
+	// The server sees it as a new connection with no request, and Shutdown waits
+	// for it until httpDrainBudget runs out. Every request below uses its own
+	// connection instead.
+	transport := &http.Transport{DisableKeepAlives: true}
+	client := &http.Client{Timeout: 100 * time.Millisecond, Transport: transport}
 	for time.Now().Before(deadline) {
 		if resp, err := client.Get("http://" + addr + "/api/stats"); err == nil {
 			resp.Body.Close()
-			serving = time.Now()
-			if code := postJSON(t, http.MethodPost, "http://"+addr+"/api/nodes/VA1000000005/config",
-				map[string]any{"tempUnitF": true, "id": 10}, &response); code != http.StatusOK || !response.Queued {
-				t.Fatalf("config: got %d %+v", code, response)
+			body, err := json.Marshal(map[string]any{"tempUnitF": true, "id": 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			post, err := (&http.Client{Timeout: 5 * time.Second, Transport: transport}).Post(
+				"http://"+addr+"/api/nodes/VA1000000005/config", "application/json", bytes.NewReader(body))
+			if err != nil {
+				t.Fatalf("config: %v\n%s", err, output.String())
+			}
+			err = json.NewDecoder(post.Body).Decode(&response)
+			post.Body.Close()
+			if err != nil || post.StatusCode != http.StatusOK || !response.Queued {
+				t.Fatalf("config: got %d %+v (%v)", post.StatusCode, response, err)
 			}
 			mutated = true
 			break
@@ -5178,15 +5226,15 @@ func TestDaemonShutdownSavePersistsAcrossTheCLI(t *testing.T) {
 	}
 
 	// An rx tap held open over the shutdown: without the closeTaps hook Main wires
-	// on the server, it would hold the whole HTTP drain budget and the child would
-	// miss the deadline below.
+	// on the server, it would hold the whole HTTP drain budget, and the child
+	// would print the drain warning that this test refuses below.
 	tapCtx, cancelTap := context.WithCancel(context.Background())
 	defer cancelTap()
 	tapReq, err := http.NewRequestWithContext(tapCtx, http.MethodGet, "http://"+addr+"/api/debug/rx", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tapResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(tapReq)
+	tapResp, err := (&http.Client{Timeout: 5 * time.Second, Transport: transport}).Do(tapReq)
 	if err != nil {
 		t.Fatalf("open the rx tap: %v\n%s", err, output.String())
 	}
@@ -5195,8 +5243,14 @@ func TestDaemonShutdownSavePersistsAcrossTheCLI(t *testing.T) {
 		t.Fatalf("rx tap: status=%d\n%s", tapResp.StatusCode, output.String())
 	}
 
-	// The whole shutdown path is budgeted, so the child must be gone well before
-	// the shutdownBudget backstop that would otherwise os.Exit(1) it.
+	// The API answered, so the signal handler of the child is armed: Main arms
+	// it before the API serves. The stop is this signal, not a run time.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	// The whole shutdown path is budgeted: the shutdownBudget backstop ends a
+	// child that hangs with os.Exit(1), which Wait reports. The timer here only
+	// covers a child that is stuck outside that path.
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
 	select {
@@ -5204,15 +5258,15 @@ func TestDaemonShutdownSavePersistsAcrossTheCLI(t *testing.T) {
 		if err != nil {
 			t.Fatalf("daemon helper: %v\n%s", err, output.String())
 		}
-		// A tap the shutdown does not release holds the drain for the whole
-		// httpDrainBudget, which this margin would not survive.
-		if elapsed := time.Since(serving); elapsed > childRun+httpDrainBudget*3/4 {
-			t.Errorf("the child took %s to stop with one open rx tap\n%s", elapsed, output.String())
-		}
-	case <-time.After(time.Until(serving.Add(childRun + 8*time.Second))):
+	case <-time.After(60 * time.Second):
 		_ = cmd.Process.Kill()
 		<-waited
-		t.Fatalf("the daemon helper did not exit within 8s of its stop signal\n%s", output.String())
+		t.Fatalf("the daemon helper did not exit after its stop signal\n%s", output.String())
+	}
+	// A tap that the shutdown does not release holds the drain for the whole
+	// httpDrainBudget, and Main then reports the drain.
+	if strings.Contains(output.String(), "did not drain") {
+		t.Errorf("an open rx tap held the HTTP drain\n%s", output.String())
 	}
 
 	store := newTestStore(t, state)
@@ -5289,9 +5343,7 @@ func TestDaemonBootsWithoutArguments(t *testing.T) {
 		<-done
 		t.Fatalf("the daemon did not serve the API on a fresh directory\n%s", output.String())
 	}
-	// The signal handler is armed just after the banner, so let the child reach
-	// it before the only SIGTERM this test sends.
-	time.Sleep(250 * time.Millisecond)
+	// The API answered, so the signal handler of the child is armed.
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

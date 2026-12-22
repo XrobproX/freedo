@@ -229,6 +229,16 @@ func (d *daemon) postStateImport(w http.ResponseWriter, r *http.Request) {
 			"the import replaces the installation, the network key, the counters and the programs: add ?confirm=true")
 		return
 	}
+	if !d.bridgeFW.claim(&d.bridgeFW.importing) {
+		writeErr(w, http.StatusConflict, errBridgeBusy.Error())
+		return
+	}
+	accepted := false // the claim then stays until the restart
+	defer func() {
+		if !accepted {
+			d.bridgeFW.release(&d.bridgeFW.importing)
+		}
+	}()
 	dir, err := os.MkdirTemp(filepath.Dir(d.state.path), ".import-")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -271,6 +281,7 @@ func (d *daemon) postStateImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	accepted = true
 	log.Printf("state: import accepted from %s: exported by freedo %s at %s", stateCaller(r), info.ExportedBy, info.ExportedAt)
 	waitSec := 0
 	if d.leasesCounters() {
@@ -434,6 +445,7 @@ func reexec() error {
 		return err
 	}
 	closeFilesOnExec()
+	keepNetworkOnExec()
 	return syscall.Exec(exe, os.Args, os.Environ())
 }
 

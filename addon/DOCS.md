@@ -28,10 +28,13 @@ before you use it.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `serial_port` | empty | The serial port of the radio bridge. Empty means no radio: the daemon only serves its API. |
+| `serial_port` | empty | The serial port of the radio bridge. Empty means no radio: the daemon only serves its API. A board with no bridge firmware gets it in the web interface, under Settings. |
+| `bridge_address` | empty | The address of a radio bridge on Wi-Fi. It replaces `serial_port`. The setup of a board under Settings fills it in. It also empties `serial_port`. To go back to USB, empty this one and set `serial_port`. |
+| `bridge_key` | empty | The key of the Wi-Fi link, 64 hex digits. The setup of a board fills it in. |
 | `api_token` | empty | The bearer token of the API. Empty means the add-on creates one on the first start. |
 | `transmit` | off | Send frames on air. Off is dry-run: the daemon listens and decides, and sends nothing. |
 | `airtime_limit` | off | Alpha, not verified on a plant: [status and help wanted](https://github.com/CappyT/freedo/issues/42). Keep the hourly airtime under the ETSI budget: 36 s. The bridge refuses above it and the radio defers some traffic near it, so a busy plant (about 100 to 120 s an hour on 9 devices) is slower. Needs the current bridge firmware. See Airtime budget in docs/OPERATION.md of the project. |
+| `radio_diagnostics` | off | Log the first bytes, RSSI, LQI and FREQEST of each frame with a bad CRC that the bridge receives in a CSL job. It adds log lines, so turn it on only to look for a link problem. Needs the current bridge firmware. See Bad-CRC frames in the log in docs/OPERATION.md of the project. |
 
 The add-on starts in dry-run. Turn Transmit on only after the
 [first radio session](https://github.com/CappyT/freedo/blob/main/docs/OPERATION.md#first-radio-session)
@@ -117,14 +120,20 @@ heating circuits, add, move and remove devices, set the time zone, open the pair
 command. The page needs this for the first setup, because the add-on keeps a token that it creates in its
 data folder. The identity of the network, the network key, a pairing with another key,
 calibration of a valve, firmware, raw device reads and the debug routes need the token, also from the
-page. The [backup](#backup) and the new measurement of the radio calibration are for Home Assistant
-administrators only.
+page. The [backup](#backup), the new measurement of the radio calibration, the setup of the radio bridge
+and the import from the tado cloud are for Home Assistant administrators only.
 Give the right to open the page with care.
 
 The port 18080 does not share this rule: a client of that port needs the token for every API route. The
 page is also at `http://<host>:18080/` when the Network tab publishes the port. It then asks for the
 token once. See [Dashboard](https://github.com/CappyT/freedo/blob/main/docs/OPERATION.md#dashboard) and
 [Security](https://github.com/CappyT/freedo/blob/main/SECURITY.md#home-assistant-ingress).
+
+### Import from tado
+
+Settings and First setup can take over the rooms, the weekly schedules and the room settings of a tado
+account. You log in on the website of tado, choose a home and select where each room goes. freedo contacts
+the tado cloud only during this import and forgets the login after it. The devices still pair one by one.
 
 ## API and token
 

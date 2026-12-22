@@ -97,12 +97,38 @@ type downlinkKindsRadio interface {
 	DownlinkKinds() map[string]radio.KindCount
 }
 
+// linkCountsRadio reports the CSL jobs of a live radio by destination device.
+type linkCountsRadio interface {
+	LinkCounts() map[string]radio.LinkCount
+}
+
+const (
+	// weakLinkMinTx is the fewest transmissions in the window that rate a link:
+	// under it, a few lost frames would flag a device that seldom gets a downlink.
+	weakLinkMinTx = 20
+	// weakLinkAckedPct is the share of acknowledged transmissions, in percent,
+	// under which a link is weak.
+	weakLinkAckedPct = 80
+)
+
+// linkView is the link object of one device in health.
+func linkView(c radio.LinkCount) map[string]any {
+	return map[string]any{
+		"windowSec": int(radio.LinkWindow / time.Second),
+		"tx":        c.Tx,
+		"txAcked":   c.Acked,
+		"weak":      c.Tx >= weakLinkMinTx && c.Acked*100 < c.Tx*weakLinkAckedPct,
+	}
+}
+
 // bridgeSettings is what the daemon sets in the bridge and the radio at the start.
 type bridgeSettings struct {
 	lbt cc1101.LBT
 	// airtimeLimit turns the airtime limit on: the firmware refuses above the
 	// budget of its listen setting, the radio defers near it and paces the trains.
 	airtimeLimit bool
+	// radioDiagnostics asks the bridge for the head of each bad-CRC frame of a CSL job.
+	radioDiagnostics bool
 }
 
 type liveRadioStatus interface {
@@ -153,7 +179,8 @@ type daemon struct {
 	// radioFault is why the radio did not start, for health. The daemon runs as
 	// with no bridge.
 	radioFault       string
-	faultMu          sync.Mutex    // radioFault changes while the daemon retries the bridge
+	faultMu          sync.Mutex // radioFault changes while the daemon retries the bridge
+	bridgeFW         bridgeFirmware
 	radioReady       chan struct{} // the bridge opens and configures again: restart to start it
 	mode             string
 	cmds             chan func()
@@ -237,16 +264,19 @@ type daemon struct {
 	// warm_state.go. It belongs to the engine goroutine.
 	warmSaved time.Time
 	// outdoor is the last outdoor temperature pushed, flowChanged when a curve
-	// or the adaptation last changed each circuit's flow limit, flowEpoch the
-	// engine start, flowAdapt the adaptation of each circuit and flowTrimmed
-	// whether the last served value of each circuit was a cut of the
-	// adaptation. All five belong to the engine goroutine; see flow_limit.go
-	// and flow_adapt.go.
+	// or the adaptation last changed each circuit's flow limit since the engine
+	// start, flowAdapt the adaptation of each circuit and flowTrimmed whether
+	// the last served value of each circuit was a cut of the adaptation. All
+	// four belong to the engine goroutine; see flow_limit.go and flow_adapt.go.
 	outdoor     *outdoorReading
 	flowChanged map[int]time.Time
-	flowEpoch   time.Time
 	flowAdapt   map[int]*flowAdapt
 	flowTrimmed map[int]bool
+	// outdoorHours is the window of the outdoor mean and outdoorSlot the slot
+	// of its last sample. Both belong to the engine goroutine; see
+	// outdoor_mean.go.
+	outdoorHours []outdoorHour
+	outdoorSlot  time.Time
 	// thermal holds the heat-up model of each zone, heating the episode each
 	// zone runs now, thermalTarget the target each zone followed at the last
 	// tick, and early the block each zone started early. All four belong to
@@ -273,6 +303,9 @@ type daemon struct {
 	historyDay  string
 	historyPrev historyCounters
 	started     time.Time
+	// moduleUnknownSince holds, per wall thermostat ref, when the daemon first
+	// saw it with no interface module id. It belongs to the engine goroutine.
+	moduleUnknownSince map[string]time.Time
 	// calMu orders the store write of a measured calibration against a
 	// re-calibration request, so a stale result never lands after the clear.
 	calMu sync.Mutex
@@ -284,6 +317,8 @@ type daemon struct {
 	// installMu serialises the management mutations: one transaction and one
 	// engine reload at a time, so two HTTP writers cannot interleave them.
 	installMu sync.Mutex
+	// cloudLogin is the login of the import from the tado cloud.
+	cloudLogin cloudLogin
 	// fw holds the firmware transfer of each device, running or last
 	// finished, keyed by wire EUI hex; see fw.go.
 	fwMu        sync.Mutex
@@ -302,6 +337,14 @@ type daemon struct {
 	// pacedLogAt is the last time the log said that the bootstrap pace held a job
 	// that an uplink offered.
 	pacedLogAt time.Time
+
+	// The state of the lost zone observers, see tickHeatDemand: the lost time
+	// that was logged for each device and zone, the reason a reboot is blocked
+	// for each device, and when each device, by wire EUI hex, was last rebooted
+	// for them. The reboot times are stored (meta observer_reboots).
+	heatDemandLogged   map[string]time.Time
+	heatDemandBlocked  map[string]string
+	heatDemandRebootAt map[string]time.Time
 }
 
 type cslAdmissionWait uint8
@@ -357,45 +400,47 @@ const (
 func newDaemon(in *tado.Install, emu *tado.EmuState, radio radio.Radio, dryRun bool, mode string) *daemon {
 	d := &daemon{
 		emu: emu, radio: radio, dryRun: dryRun, mode: mode,
-		cmds:             make(chan func()),
-		dispatch:         make(chan struct{}, 1),
-		done:             make(chan struct{}),
-		radioLost:        make(chan error, 1),
-		restart:          make(chan struct{}, 1),
-		radioReady:       make(chan struct{}, 1),
-		retryAfter:       time.After,
-		retryNow:         time.Now,
-		retryRand:        randomRetryUint16,
-		retryDue:         make(map[string]uint64),
-		retryAt:          make(map[string]time.Time),
-		retryMID:         make(map[string]uint16),
-		coapRetryBase:    make(map[string]coapRetryState),
-		dispatchDue:      make(map[string]bool),
-		cslAdmissionWait: make(map[string]cslAdmissionWait),
-		linkMaint:        make(map[string]linkMaintEntry),
-		zoneSched:        make(map[int]scheduledBlock),
-		schedPushed:      make(map[int]scheduledBlock),
-		awayTarget:       make(map[int]float64),
-		awayPushed:       make(map[int]float64),
-		programOwed:      make(map[programWrite]uint64),
-		windows:          make(map[int]zoneWindow),
-		windowOwed:       make(map[windowWrite]*windowOwed),
-		roomTemps:        make(map[int]*roomTemp),
-		roomRefused:      make(map[int]roomRefusal),
-		zoneOwners:       make(map[int]*zoneOwner),
-		flowChanged:      make(map[int]time.Time),
-		flowAdapt:        make(map[int]*flowAdapt),
-		flowTrimmed:      make(map[int]bool),
-		thermal:          make(map[int]*thermalModel),
-		heating:          make(map[int]*heatEpisode),
-		thermalTarget:    make(map[int]float64),
-		early:            make(map[int]earlyStart),
-		plant:            make(map[int]*plantRun),
-		fw:               make(map[string]*fwTransfer),
-		fwTiming:         defaultFwTiming,
-		started:          time.Now(),
-		taps:             make(map[*rxTap]struct{}),
-		tapStop:          make(chan struct{}),
+		cmds:               make(chan func()),
+		dispatch:           make(chan struct{}, 1),
+		done:               make(chan struct{}),
+		radioLost:          make(chan error, 1),
+		restart:            make(chan struct{}, 1),
+		radioReady:         make(chan struct{}, 1),
+		bridgeFW:           bridgeFirmware{request: make(chan struct{}, 1)},
+		retryAfter:         time.After,
+		retryNow:           time.Now,
+		retryRand:          randomRetryUint16,
+		retryDue:           make(map[string]uint64),
+		retryAt:            make(map[string]time.Time),
+		retryMID:           make(map[string]uint16),
+		coapRetryBase:      make(map[string]coapRetryState),
+		dispatchDue:        make(map[string]bool),
+		cslAdmissionWait:   make(map[string]cslAdmissionWait),
+		linkMaint:          make(map[string]linkMaintEntry),
+		zoneSched:          make(map[int]scheduledBlock),
+		schedPushed:        make(map[int]scheduledBlock),
+		awayTarget:         make(map[int]float64),
+		awayPushed:         make(map[int]float64),
+		programOwed:        make(map[programWrite]uint64),
+		windows:            make(map[int]zoneWindow),
+		windowOwed:         make(map[windowWrite]*windowOwed),
+		roomTemps:          make(map[int]*roomTemp),
+		roomRefused:        make(map[int]roomRefusal),
+		zoneOwners:         make(map[int]*zoneOwner),
+		flowChanged:        make(map[int]time.Time),
+		flowAdapt:          make(map[int]*flowAdapt),
+		flowTrimmed:        make(map[int]bool),
+		thermal:            make(map[int]*thermalModel),
+		heating:            make(map[int]*heatEpisode),
+		thermalTarget:      make(map[int]float64),
+		early:              make(map[int]earlyStart),
+		plant:              make(map[int]*plantRun),
+		fw:                 make(map[string]*fwTransfer),
+		fwTiming:           defaultFwTiming,
+		started:            time.Now(),
+		moduleUnknownSince: make(map[string]time.Time),
+		taps:               make(map[*rxTap]struct{}),
+		tapStop:            make(chan struct{}),
 	}
 	d.inst.Store(in)
 	if emu != nil {
@@ -497,7 +542,6 @@ func (d *daemon) run(ctx context.Context) {
 		cslCompletions = radio.CSLCompletions()
 	}
 	d.initLinkMaintenance()
-	d.flowEpoch = d.retryNow()
 	maintenance := time.NewTicker(128 * time.Millisecond)
 	defer maintenance.Stop()
 	// Proxied zone GETs expire on wall time, not on received traffic: the member
@@ -538,8 +582,10 @@ func (d *daemon) run(ctx context.Context) {
 				d.tx(a)
 			}
 			d.tickCounters(d.emu)
+			d.noteUnknownModules(d.emu)
 			d.tickHomeState(d.emu)
 			d.tickZoneOwners(d.emu)
+			d.tickHeatDemand(d.emu)
 			d.tickWarmState(d.emu)
 			d.tickWindows(d.emu)
 			d.tickPairWindow(d.emu)
@@ -548,6 +594,7 @@ func (d *daemon) run(ctx context.Context) {
 			flowChanged := d.tickFlowLimits(d.emu)
 			utcChanged := d.tickUTCOffset(d.emu)
 			d.tickFwRead(d.emu)
+			d.tickExtuiRead(d.emu)
 			d.tickSerials(d.emu)
 			targets, err := d.emu.ExpireBoosts(d.retryNow())
 			if err != nil {
@@ -575,11 +622,7 @@ func (d *daemon) run(ctx context.Context) {
 			}
 			d.handleFrame(fr, true)
 		case completion := <-cslCompletions:
-			d.handleCSLCompletion(completion)
-			for _, frame := range completion.Frames {
-				d.handleFrame(frame, false)
-			}
-			d.chainQueuedDispatch(completion)
+			d.processCSLCompletion(completion)
 		case <-ctx.Done():
 			close(d.done)
 			return
@@ -621,6 +664,35 @@ func (d *daemon) noteAnswersEnded(ended []tado.Action, acked bool) {
 			d.emu.NoteAnswerEnded(a.Bytes[3:11], a.AnswerMID, acked)
 		}
 	}
+}
+
+// processCSLCompletion takes one completion of the radio queue: the job, the
+// frames of its ACK and follow windows, the end of a zone measure that got no
+// answer, and the dispatch of the next queued downlink.
+func (d *daemon) processCSLCompletion(completion radio.CSLCompletion) {
+	d.handleCSLCompletion(completion)
+	for _, frame := range completion.Frames {
+		d.handleFrame(frame, false)
+	}
+	if completion.Result != nil && completion.Result.Ack != nil {
+		d.settleZoneMeasure(completion.Action)
+	}
+	d.chainQueuedDispatch(completion)
+}
+
+// settleZoneMeasure ends the round of a zone measure that the device acked at
+// MAC level, once the follow window had its chance to carry the answer. The
+// next round carries the new value: a retry would send an old one.
+func (d *daemon) settleZoneMeasure(action tado.Action) {
+	if !action.QueueAttempt || len(action.Bytes) < 11 || action.JobKind() != "measure" {
+		return
+	}
+	if !d.emu.SettleZoneMeasure(action.Bytes[3:11], action.QueueMID, action.Bytes[2]) {
+		return
+	}
+	target := d.queueTarget(action)
+	delete(d.retryAt, target)
+	delete(d.retryMID, target)
 }
 
 func (d *daemon) handleCSLCompletion(completion radio.CSLCompletion) {
@@ -695,10 +767,7 @@ func (d *daemon) logCSLCompletionFollow(completion radio.CSLCompletion) {
 	if completion.Result == nil || len(completion.Result.Follow) == 0 {
 		return
 	}
-	var key []byte
-	if inst := d.inst.Load(); inst != nil {
-		key = inst.NetworkKey()
-	}
+	inst := d.inst.Load()
 	for _, follow := range completion.Result.Follow {
 		if follow == nil {
 			continue
@@ -707,11 +776,18 @@ func (d *daemon) logCSLCompletionFollow(completion radio.CSLCompletion) {
 			radio.LogCRCDrop("csl follow", completion.Action.Node, follow)
 			continue
 		}
-		log.Printf("csl follow: %s", formatCSLFollow(completion.Action, key, follow.Payload))
+		log.Printf("csl follow: %s", formatCSLFollow(completion.Action, inst, follow.Payload))
 	}
 }
 
-func formatCSLFollow(action tado.Action, key, raw []byte) string {
+// formatCSLFollow describes one frame that came back in the follow window of
+// action. The source of the frame ends the line of an answer: a zone that
+// answers from another node shows there.
+func formatCSLFollow(action tado.Action, inst *tado.Install, raw []byte) string {
+	var key []byte
+	if inst != nil {
+		key = inst.NetworkKey()
+	}
 	requestURI := "unavailable"
 	var request *tado.CoAPMessage
 	if data, err := tado.ParseData(key, action.Bytes); err == nil {
@@ -724,7 +800,11 @@ func formatCSLFollow(action tado.Action, key, raw []byte) string {
 	}
 	class := tado.Classify(raw)
 	if class != tado.ClassData && class != tado.ClassDataPending {
-		return fmt.Sprintf("node=%s request=%s non-coap class=%s", action.Node, requestURI, class)
+		line := fmt.Sprintf("node=%s request=%s non-coap class=%s", action.Node, requestURI, class)
+		if ack, err := tado.ParseEnhAck(raw); err == nil {
+			line += " src=" + inst.NodeName(ack.SrcEUI)
+		}
+		return line
 	}
 	data, err := tado.ParseData(key, raw)
 	if err != nil {
@@ -732,7 +812,7 @@ func formatCSLFollow(action tado.Action, key, raw []byte) string {
 	}
 	app := tado.ParseApp(data.Plaintext)
 	if app == nil || app.CoAP == nil {
-		return fmt.Sprintf("node=%s request=%s non-coap app", action.Node, requestURI)
+		return fmt.Sprintf("node=%s request=%s non-coap app src=%s", action.Node, requestURI, inst.NodeName(data.SrcEUI()))
 	}
 	response := app.CoAP
 	responseURI := response.URI()
@@ -741,8 +821,8 @@ func formatCSLFollow(action tado.Action, key, raw []byte) string {
 	}
 	midMatch := request != nil && response.MID == request.MID
 	tokenMatch := request != nil && bytes.Equal(response.Token, request.Token)
-	return fmt.Sprintf("node=%s request=%s response=%s code=%s mid=%04x mid-match=%t token-match=%t tlv=%s",
-		action.Node, requestURI, responseURI, response.Code, response.MID, midMatch, tokenMatch, formatCSLFollowTLVs(app.TLVs))
+	return fmt.Sprintf("node=%s request=%s response=%s code=%s mid=%04x mid-match=%t token-match=%t tlv=%s src=%s",
+		action.Node, requestURI, responseURI, response.Code, response.MID, midMatch, tokenMatch, formatCSLFollowTLVs(app.TLVs), inst.NodeName(data.SrcEUI()))
 }
 
 func formatCSLFollowTLVs(tlvs []tado.TLV) string {
@@ -1091,6 +1171,8 @@ func (d *daemon) handleFrame(fr []byte, paired bool) {
 	// After the answer: the report takes its 2.05 before the zone writes.
 	defer d.takeWindowReports(d.emu)
 	defer d.takeOverlayReports(d.emu)
+	defer d.logTimerRefusals(d.emu)
+	defer d.logErrReports(d.emu)
 	defer d.logFallbackEvents(d.emu)
 	defer d.logZoneStateReports(d.emu)
 	defer d.saveLearned(d.emu)
@@ -1138,11 +1220,17 @@ func (d *daemon) handleFrame(fr []byte, paired bool) {
 			log.Printf("immediate tx: %v", err)
 			d.pacedLogAt = d.retryNow()
 		}
+		for _, sent := range result.Delivered {
+			d.settleZoneMeasure(sent)
+		}
 		d.retryPaced(batch, result, err)
 		return
 	}
 	for _, ack := range result.Acks {
 		d.handleFrame(ack, false)
+	}
+	for _, sent := range result.Delivered {
+		d.settleZoneMeasure(sent)
 	}
 }
 
@@ -1201,6 +1289,9 @@ func (d *daemon) dispatchQueued(e *tado.EmuState, target string) {
 	}
 	for _, ack := range result.Acks {
 		d.handleFrame(ack, false)
+	}
+	for _, sent := range result.Delivered {
+		d.settleZoneMeasure(sent)
 	}
 	after := e.Pending(target)
 	if after == 0 {
@@ -1828,6 +1919,7 @@ type bridgeLink interface {
 	radio.SeededBridge
 	Banner() string
 	Baud() int
+	HardReset() bool
 	Configure(...cc1101.ConfigureOption) error
 }
 
@@ -1848,7 +1940,8 @@ var errRadioConfigure = errors.New("configure the bridge")
 // stop the daemon: it runs as with no bridge on a mock radio, and fault says why.
 // A firmware below cc1101.FirmwareLevel needs a flash, so fault names the
 // firmware found and what to flash. A bridge that fails its configuration can
-// recover, so retry is true and the caller tries again.
+// recover, so retry is true and the caller tries again. So does a board that does
+// not answer: it can need its first firmware, which the dashboard writes.
 func openRadio(store *stateStore, port string, coordinator []byte, phase uint16, autoAck, tuneDebug bool, set bridgeSettings) (link radio.Radio, mode, fault string, retry bool, err error) {
 	r, err := newLiveRadio(store, port, coordinator, phase, autoAck, tuneDebug, set)
 	var fw *cc1101.FirmwareError
@@ -1856,7 +1949,7 @@ func openRadio(store *stateStore, port string, coordinator []byte, phase uint16,
 	case errors.As(err, &fw):
 		fmt.Fprintf(os.Stderr, "WARNING: %v: the radio is not started\n", err)
 		return radio.NewMock(nil), "mock", err.Error(), false, nil
-	case errors.Is(err, errRadioConfigure):
+	case errors.Is(err, errRadioConfigure), errors.Is(err, cc1101.ErrSilent):
 		fmt.Fprintf(os.Stderr, "WARNING: %v: the radio is not started\n", err)
 		return radio.NewMock(nil), "mock", retryFault(err), true, nil
 	case err != nil:
@@ -1867,22 +1960,33 @@ func openRadio(store *stateStore, port string, coordinator []byte, phase uint16,
 
 // retryFault is the health text of a bridge that the daemon tries to start again.
 func retryFault(err error) string {
-	return fmt.Sprintf("%v: the daemon tries again every %s", err, radioRetryEvery)
+	return fmt.Sprintf("%v: the daemon tries again every %s", err, retryWait(err))
 }
 
 // openConfiguredBridge opens the bridge, loads its register set and writes the
 // calibration seed, which is the start check that the retry probe repeats. stored
 // says the register holds a stored calibration. A failure after the open closes
-// the bridge and wraps errRadioConfigure.
+// the bridge and wraps errRadioConfigure. So does every fault of the Wi-Fi link.
 func openConfiguredBridge(store *stateStore, port string, set bridgeSettings) (br bridgeLink, stored bool, err error) {
 	br, err = openBridge(port)
+	noteFirmware(err)
+	if errors.Is(err, cc1101.ErrUnreachable) || errors.Is(err, cc1101.ErrBridgeKey) || errors.Is(err, cc1101.ErrSessionLost) {
+		return nil, false, fmt.Errorf("%w: %w", errRadioConfigure, err)
+	}
 	if err != nil {
 		return nil, false, err
 	}
-	log.Printf("bridge: %s at %d baud", br.Banner(), br.Baud())
+	after := ""
+	if br.HardReset() {
+		after = ", after a hard reset through RTS"
+	}
+	log.Printf("bridge: %s at %d baud%s", br.Banner(), br.Baud(), after)
+	banner := br.Banner()
+	liveBanner.Store(&banner)
 	// The firmware counts the airtime from zero after a reset. The load gives it
 	// the count of the previous run, before it accepts any transmission.
 	if err := br.Configure(bridgeConfigureOptions(store, set)...); err != nil {
+		noteFirmware(err)
 		br.Close()
 		return nil, false, fmt.Errorf("%w: %w", errRadioConfigure, err)
 	}
@@ -1900,6 +2004,9 @@ func bridgeConfigureOptions(store *stateStore, set bridgeSettings) []cc1101.Conf
 	opts := []cc1101.ConfigureOption{cc1101.WithAirtime(storedAirtime(store, time.Now())), cc1101.WithLBT(set.lbt)}
 	if budget, limited := airtimeBudgetFor(set); limited {
 		opts = append(opts, cc1101.WithAirtimeBudget(budget))
+	}
+	if set.radioDiagnostics {
+		opts = append(opts, cc1101.WithBadFrameReports())
 	}
 	return opts
 }
@@ -2186,22 +2293,31 @@ func overlayOf(mode string) (byte, bool) {
 	return 0, false
 }
 
-// resolveID picks the CoAP logical id from an explicit body value, learned
-// uplink state, the device declaration, or one unambiguous zone membership.
+// resolveID picks the CoAP logical id from an explicit body value, the device
+// declaration, or one unambiguous zone membership. The id of the last uplink picks
+// one of several zones, or stands in for a device with none. It never overrides the
+// installation: a device that moved from another network first names its old zone.
 func resolveID(e *tado.EmuState, inst *tado.Install, short string, want *int) (int, error) {
 	if want != nil {
 		return *want, nil
 	}
+	learned := 0
 	for _, n := range e.Nodes() {
-		if n.Short == short && n.LastID != 0 {
-			return n.LastID, nil
+		if n.Short == short {
+			learned = n.LastID
 		}
 	}
 	if inst == nil {
+		if learned != 0 {
+			return learned, nil
+		}
 		return 0, errors.New("id required")
 	}
 	dev, err := inst.Resolve(short)
 	if err != nil {
+		if learned != 0 {
+			return learned, nil
+		}
 		return 0, err
 	}
 	if dev.Zone != nil {
@@ -2221,10 +2337,12 @@ func resolveID(e *tado.EmuState, inst *tado.Install, short string, want *int) (i
 			}
 		}
 	}
-	switch len(zones) {
-	case 1:
+	switch {
+	case len(zones) == 1:
 		return zones[0], nil
-	case 0:
+	case learned != 0 && (len(zones) == 0 || slices.Contains(zones, learned)):
+		return learned, nil
+	case len(zones) == 0:
 		return 0, errors.New("id required")
 	}
 	ids := make([]string, len(zones))
@@ -2255,6 +2373,8 @@ func (d *daemon) mux() *http.ServeMux {
 	m.HandleFunc("GET /api/stats", d.getStats)
 	m.HandleFunc("GET /api/home", d.getHome)
 	m.HandleFunc("PATCH /api/home", d.patchHome)
+	m.HandleFunc("GET /api/room-order", d.getRoomOrder)
+	m.HandleFunc("PUT /api/room-order", d.putRoomOrder)
 	m.HandleFunc("GET /api/zones", d.getZones)
 	m.HandleFunc("POST /api/zones/{number}/offset", d.postZoneOffset)
 	m.HandleFunc("GET /api/zones/{number}/schedule", d.getZoneSchedule)
@@ -2267,6 +2387,10 @@ func (d *daemon) mux() *http.ServeMux {
 	m.HandleFunc("POST /api/presets/{id}/activate", d.activatePreset)
 	m.HandleFunc("GET /api/presets/{id}/schedules", d.getPresetSchedules)
 	m.HandleFunc("POST /api/zones/{number}/window", d.postZoneWindow)
+	m.HandleFunc("GET /api/bridge/firmware", d.getBridgeFirmware)
+	m.HandleFunc("POST /api/bridge/firmware", d.postBridgeFirmware)
+	m.HandleFunc("GET /api/bridge/firmware/image", d.getBridgeImage)
+	m.HandleFunc("POST /api/bridge/link", d.postBridgeLink)
 	m.HandleFunc("POST /api/zones/{number}/temperature", d.postZoneTemperature)
 	m.HandleFunc("DELETE /api/zones/{number}/temperature", d.deleteZoneTemperature)
 	m.HandleFunc("POST /api/zones/{number}/setpoint", d.postZoneSetpoint)
@@ -2297,6 +2421,7 @@ func (d *daemon) mux() *http.ServeMux {
 	m.HandleFunc("POST /api/nodes/{id}/reboot", d.postReboot)
 	m.HandleFunc("POST /api/nodes/{id}/extui", d.postExtui)
 	m.HandleFunc("POST /api/nodes/{id}/config", d.postConfig)
+	m.HandleFunc("POST /api/nodes/{id}/config/resend", d.postConfigResend)
 	m.HandleFunc("DELETE /api/nodes/{id}/config/offlineScheduleEnabled", d.deleteOfflineSchedule)
 	m.HandleFunc("PUT /api/nodes/{id}/schedule", d.putSchedule)
 	m.HandleFunc("POST /api/boiler/dhw", d.postBoilerDHW)
@@ -2508,6 +2633,11 @@ func (d *daemon) healthEngine(e *tado.EmuState, txArmed bool) map[string]any {
 			"sent":      stats.DownlinksSent,
 			"delivered": stats.DownlinksDelivered,
 			"dropped":   stats.DownlinksDropped,
+			"measure": map[string]any{
+				"ackedNoAnswer": stats.ZoneMeasureUnanswered,
+				"busy":          stats.ZoneMeasureBusy,
+				"late":          stats.ZoneMeasureLate,
+			},
 		},
 		"queue": map[string]any{
 			"pending":     pending,
@@ -2562,12 +2692,20 @@ func (d *daemon) deviceHealth(e *tado.EmuState) ([]map[string]any, []map[string]
 		learned[vv.Short] = vv
 	}
 	now := d.retryNow()
+	stalled := d.noteUnknownModules(e)
+	lostDemands := d.lostDemands(e, inst, now)
+	heat, _ := inst.BoilerTarget()
+	var links map[string]radio.LinkCount
+	if lr, ok := d.radio.(linkCountsRadio); ok {
+		links = lr.LinkCounts()
+	}
 	devices := make([]map[string]any, 0, len(inst.Devices))
 	alerts := []map[string]any{}
 	for i := range inst.Devices {
 		dev := &inst.Devices[i]
 		vv := learned[dev.Short()]
 		d.applyAlerts(&vv, dev.Kind, inst.Options, now)
+		isHeat := heat != nil && heat.Ref() == dev.Ref()
 		var lastSeen any
 		if vv.LastSeenUnix != 0 {
 			lastSeen = time.Unix(vv.LastSeenUnix, 0).UTC().Format(time.RFC3339)
@@ -2580,6 +2718,7 @@ func (d *daemon) deviceHealth(e *tado.EmuState) ([]map[string]any, []map[string]
 			"deviceWarnings": vv.DeviceWarnings, "commsWarnings": vv.CommsWarnings,
 			"offline": vv.Offline, "lastSeen": lastSeen,
 			"fallbackMode": vv.FallbackMode,
+			"link":         linkView(links[dev.Short()]),
 		})
 		var raised []string
 		if vv.LowBattery {
@@ -2591,10 +2730,30 @@ func (d *daemon) deviceHealth(e *tado.EmuState) ([]map[string]any, []map[string]
 		if vv.Offline {
 			raised = append(raised, "offline")
 		}
+		if stalled[dev.Ref()] {
+			raised = append(raised, alertSetInterfaceModule)
+		}
+		var boiler map[string]any
+		var lostZones []int
+		if x := lostDemands[dev.Ref()]; x != nil {
+			raised = append(raised, alertHeatDemandLost)
+			lostZones = x.zones
+		}
+		if isHeat {
+			if f, ok := e.BoilerFault(dev); ok {
+				raised = append(raised, alertBoilerFault)
+				boiler = boilerFaultFields(f)
+			}
+		}
 		if len(raised) > 0 {
-			alerts = append(alerts, map[string]any{
+			alert := map[string]any{
 				"device": name, "short": dev.Short(), "label": dev.Label, "alerts": raised,
-			})
+			}
+			maps.Copy(alert, boiler)
+			if lostZones != nil {
+				alert["zones"] = lostZones
+			}
+			alerts = append(alerts, alert)
 		}
 	}
 	return devices, alerts
@@ -2640,12 +2799,29 @@ func (d *daemon) logZoneStateReports(e *tado.EmuState) {
 	for _, r := range e.TakeZoneStateReports() {
 		note := ""
 		switch {
+		case r.Stale && r.Restated:
+			note = " (member holds a replaced block: not taken, not relayed, the newest block is queued to it)"
 		case r.Stale:
 			note = " (stale echo of a replaced write, not taken)"
 		case r.Behind:
 			note = " (member has not taken the device overlay, setpoint not taken)"
 		}
 		log.Printf("zone %d z/s from %s: %s%s", r.Zone, r.Device, tado.ZoneStateSummary(r.Body), note)
+	}
+}
+
+// logErrReports logs the payload of each PUT d/<serial>/err: the tags and the
+// hex of each value.
+func (d *daemon) logErrReports(e *tado.EmuState) {
+	for _, r := range e.TakeErrReports() {
+		log.Printf("%s PUT %s: %s", r.Device, r.Path, r.Body)
+	}
+}
+
+// logTimerRefusals logs each overlay timer a node refused with 4.00 or 4.02.
+func (d *daemon) logTimerRefusals(e *tado.EmuState) {
+	for _, r := range e.TakeTimerRefusals() {
+		log.Printf("warning: %s", r)
 	}
 }
 
@@ -2656,11 +2832,15 @@ func (d *daemon) logFallbackEvents(e *tado.EmuState) {
 	inst := d.inst.Load()
 	for _, ev := range e.TakeFallbackEvents() {
 		what := "device " + ev.Device
+		if len(ev.MemberOf) > 0 {
+			log.Printf("warning: device %s is a member, not the owner, of zone(s) %v and reports fallback %d: it feeds its own temperature to the zone",
+				ev.Device, ev.MemberOf, ev.To)
+		}
 		if ev.Zone >= 0 {
 			what = fmt.Sprintf("zone %d (reported by %s)", ev.Zone, ev.Device)
 		} else if inst != nil {
-			if dev, err := inst.Resolve(ev.Device); err == nil && dev.Kind == tado.KindValve {
-				log.Printf("valve %s reports zone control mode %d (0 present, 1 absent)", ev.Device, ev.To)
+			if dev, err := inst.Resolve(ev.Device); err == nil && (dev.Kind == tado.KindValve || dev.Kind == tado.KindSensor) {
+				log.Printf("%s %s reports zone control mode %d (0 present, 1 absent)", dev.Kind, ev.Device, ev.To)
 				continue
 			}
 		}
@@ -2750,16 +2930,43 @@ func (d *daemon) getNode(w http.ResponseWriter, r *http.Request) {
 	write(w, v, err)
 }
 
-// getBoiler adds the flow limit state and the energy estimate to the boiler view.
+// getBoiler adds the stale data flag, the flow limit state and the energy
+// estimate to the boiler view.
 func (d *daemon) getBoiler(w http.ResponseWriter, r *http.Request) {
 	v, err := d.doReq(r, func(e *tado.EmuState) (any, error) {
+		now := d.retryNow()
 		return struct {
 			tado.BoilerView
+			// DataStale is true while the boiler data of the heat source does not
+			// update under a call for heat (tado.BoilerDataStale).
+			DataStale bool           `json:"DataStale"`
 			FlowLimit map[string]any `json:"flowLimit"`
 			Energy    map[string]any `json:"energy"`
-		}{e.Snapshot().Boiler, d.flowLimitView(e), d.energyView(d.retryNow())}, nil
+		}{e.Snapshot().Boiler, d.boilerDataStale(e, now), d.flowLimitView(e), d.energyView(now)}, nil
 	})
 	write(w, v, err)
+}
+
+// boilerDataStale rates the boiler data of the heat source. A plant with no
+// boiler, with no heat source and one whose thermostat is offline have none to
+// rate: the offline alert names that problem.
+func (d *daemon) boilerDataStale(e *tado.EmuState, now time.Time) bool {
+	inst := d.inst.Load()
+	if inst == nil || inst.Options.NoBoilerSet() {
+		return false
+	}
+	heat, _ := inst.BoilerTarget()
+	if heat == nil {
+		return false
+	}
+	for _, vv := range e.NodeViews() {
+		if vv.Short != heat.Short() {
+			continue
+		}
+		d.applyAlerts(&vv, heat.Kind, inst.Options, now)
+		return !vv.Offline && e.BoilerDataStale(heat, now)
+	}
+	return false
 }
 
 func (d *daemon) getCircuits(w http.ResponseWriter, r *http.Request) {
@@ -2819,6 +3026,10 @@ func (d *daemon) declaredZones(e *tado.EmuState) []map[string]any {
 		}
 		if rep, err := inst.DemandReporter(z.Number); err == nil {
 			zone["reporter"] = rep.Short()
+		}
+		if elected, err := inst.ElectedDevice(z.Number); err == nil {
+			zone["elected"] = elected.Short()
+			zone["electedSource"] = inst.ElectedSource(z.Number)
 		}
 		if sensor, err := inst.MeasuringDevice(z.Number); err == nil {
 			zone["measuringDevice"] = sensor.Short()
@@ -3132,7 +3343,7 @@ func (d *daemon) tickHomeState(e *tado.EmuState) {
 // restoreHomeState loads the home state the engine keeps in the database: the
 // away flag, the program presets, the windows, the heat-up models, the
 // adapted flow limits, the room temperatures, the observe registrations of the
-// owned zones, the block each zone last took, the
+// owned zones, the automatic reboots for them, the block each zone last took, the
 // zone rewrites still owed and the early starts running. With that baseline the
 // first tick writes each zone whose program moved while the daemon was down, and
 // each owed write, and no other.
@@ -3157,10 +3368,14 @@ func (d *daemon) restoreHomeState(e *tado.EmuState) error {
 	if err := d.restoreFlowAdapt(); err != nil {
 		return err
 	}
+	d.restoreOutdoorHours()
 	if err := d.restoreRoomTemps(); err != nil {
 		return err
 	}
 	if err := d.restoreZoneObservers(e); err != nil {
+		return err
+	}
+	if err := d.restoreObserverReboots(); err != nil {
 		return err
 	}
 	if err := d.restoreWarmState(e); err != nil {
@@ -3209,6 +3424,15 @@ func (d *daemon) tickUTCOffset(e *tado.EmuState) bool {
 // nothing.
 func (d *daemon) tickFwRead(e *tado.EmuState) {
 	if target := e.ReadFirmwareState(d.retryNow()); target != "" {
+		d.requestQueuedDispatch(target)
+	}
+}
+
+// tickExtuiRead reads z/extui once from each declared valve and wall thermostat,
+// one spaced read at a time. The answer decides whether the device gets the
+// endpoints of the coordinator. An unarmed radio queues nothing.
+func (d *daemon) tickExtuiRead(e *tado.EmuState) {
+	if target := e.ReadExtui(d.retryNow()); target != "" {
 		d.requestQueuedDispatch(target)
 	}
 }
@@ -4076,7 +4300,7 @@ func (d *daemon) postConfig(w http.ResponseWriter, r *http.Request) {
 	// value in the body wins. The wall thermostat's served document already
 	// follows the offset in force (SyncUTCOffset).
 	inst := d.inst.Load()
-	if cw.UTCOffsetMin == nil && inst != nil && n.Kind != tado.KindThermostat {
+	if cw.UTCOffsetMin == nil && inst != nil && n.Kind != tado.KindThermostat && n.Kind != tado.KindSensor {
 		off := inst.Options.UTCOffsetAt(d.retryNow())
 		cw.UTCOffsetMin = &off
 	}
@@ -4089,32 +4313,58 @@ func (d *daemon) postConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	d.configWrite(w, r, target, nil, func(e *tado.EmuState) error {
-		// The wall thermostat takes no write, so the id of its two zones
-		// matters to nobody.
+	d.configWrite(w, r, target, nil, func(e *tado.EmuState) (bool, error) {
+		// Read-served devices take no write, so the id matters to nobody.
 		id, err := resolveID(e, inst, n.Short(), b.ID)
-		if err != nil && n.Kind != tado.KindThermostat {
-			return err
+		if err != nil && n.Kind != tado.KindThermostat && n.Kind != tado.KindSensor {
+			return false, err
 		}
-		return e.EnqueueConfig(target, id, cw)
+		return e.EnqueueConfigQueued(target, id, cw)
+	})
+}
+
+// postConfigResend has a device read its d/config and zone documents again with no
+// change, as after a change of the zone owner. A valve homes its motor on the write.
+func (d *daemon) postConfigResend(w http.ResponseWriter, r *http.Request) {
+	n, target, ok := d.pathNode(w, r)
+	if !ok {
+		return
+	}
+	var b struct {
+		ID *int `json:"id"`
+	}
+	if !decodeBody(w, r, &b) {
+		return
+	}
+	inst := d.inst.Load()
+	d.configWrite(w, r, target, nil, func(e *tado.EmuState) (bool, error) {
+		id, err := resolveID(e, inst, n.Short(), b.ID)
+		if err != nil && n.Kind != tado.KindThermostat && n.Kind != tado.KindSensor {
+			return false, err
+		}
+		return e.ResendConfig(target, id)
 	})
 }
 
 // configWrite runs a d/config write on the engine and answers how it reaches
-// the device: queued, or served on the device's own next read when the device
-// drops the written document (the wall thermostat). reread tells whether a
-// trigger that makes that read come at once waits in the queue. extra merges
-// endpoint fields.
+// the device: queued, unchanged when the write leaves the document as it is and
+// queues nothing, or served on the device's own next read when the device drops
+// the written document (wall thermostat or wireless sensor). reread tells
+// whether a trigger that makes that read come at once waits in the queue. extra
+// merges endpoint fields.
 func (d *daemon) configWrite(w http.ResponseWriter, r *http.Request, target string, extra map[string]any,
-	write func(*tado.EmuState) error) {
+	write func(*tado.EmuState) (bool, error)) {
 	v, err := d.doReq(r, func(e *tado.EmuState) (any, error) {
-		if err := write(e); err != nil {
+		queued, err := write(e)
+		if err != nil {
 			return nil, err
 		}
-		body := map[string]any{"queued": true}
+		body := map[string]any{"queued": queued}
 		if e.ServesConfigOnRead(target) {
 			body["queued"], body["served"] = false, true
 			body["reread"] = e.ConfigRereadQueued(target)
+		} else if !queued {
+			body["unchanged"] = true
 		}
 		d.dispatchQueued(e, target)
 		body["pending"] = e.Pending(target)
@@ -4140,10 +4390,9 @@ func (d *daemon) deleteOfflineSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	inst := d.inst.Load()
 	v, err := d.doReq(r, func(e *tado.EmuState) (any, error) {
-		// The wall thermostat takes no write, so the id of its two zones matters
-		// to nobody.
+		// Read-served devices take no write, so the zone id matters to nobody.
 		id, err := resolveID(e, inst, n.Short(), nil)
-		if err != nil && n.Kind != tado.KindThermostat {
+		if err != nil && n.Kind != tado.KindThermostat && n.Kind != tado.KindSensor {
 			return nil, err
 		}
 		written, err := e.ClearOfflineSchedule(target, id)
@@ -4214,12 +4463,12 @@ func (d *daemon) postZoneOffset(w http.ResponseWriter, r *http.Request) {
 	}
 	target := hex.EncodeToString(targetDevice.WireEUI())
 	extra := map[string]any{"zone": zoneNumber, "target": targetName(targetDevice), "offsetC": *b.OffsetC, "mode": mode}
-	d.configWrite(w, r, target, extra, func(e *tado.EmuState) error {
+	d.configWrite(w, r, target, extra, func(e *tado.EmuState) (bool, error) {
 		d.noteOffsetChange(inst, zoneNumber)
 		if mode == tado.OffsetModeDbg2 {
-			return e.EnqueueCalibOffsetDbg2(target, zoneNumber, offset)
+			return true, e.EnqueueCalibOffsetDbg2(target, zoneNumber, offset)
 		}
-		return e.EnqueueConfig(target, zoneNumber, cw)
+		return e.EnqueueConfigQueued(target, zoneNumber, cw)
 	})
 }
 
@@ -4395,6 +4644,12 @@ func (d *daemon) postNodeDbgStats(w http.ResponseWriter, r *http.Request) {
 	queued(w, v, err, nil)
 }
 
+// debugMemoryReadMax is the response buffer of the device. The d/dbg/m GET
+// handler copies len bytes into it with no check (valve 0x20280), so a longer
+// read overwrites what follows the buffer, and the answer still carries 134
+// bytes at most.
+const debugMemoryReadMax = 134
+
 func debugMemoryQuery(r *http.Request) ([]string, bool, error) {
 	q := r.URL.Query()
 	for name, values := range q {
@@ -4421,11 +4676,11 @@ func debugMemoryQuery(r *http.Request) ([]string, bool, error) {
 	}
 	ln := lenValues[0]
 	if ln == "" || strings.Trim(ln, "0123456789") != "" {
-		return nil, false, errors.New("len must be decimal 1-255")
+		return nil, false, errors.New("len must be decimal 1-134")
 	}
 	length, err := strconv.ParseUint(ln, 10, 8)
-	if err != nil || length == 0 {
-		return nil, false, errors.New("len must be decimal 1-255")
+	if err != nil || length == 0 || length > debugMemoryReadMax {
+		return nil, false, errors.New("len must be decimal 1-134")
 	}
 	if !debugMemoryReadable(address, length) {
 		return nil, false, errors.New("adr and len must stay inside flash 0-7ffff, FICR/UICR 10000000-10001fff, SRAM 20000000-2000ffff or external flash 80000000-ffffffff")
@@ -4754,6 +5009,8 @@ func Main(args []string) {
 	tuneDebug := fs.Bool("tune-debug", false, "log the FREQEST reading of every received frame (overrides tune_debug)")
 	lbtOn := fs.Bool("lbt", false, "listen before the first frame of a CSL job and defer the job while the channel is busy (needs bridge firmware with CMD_LBT)")
 	lbtThreshold := fs.Int("lbt-threshold", defaultLBTThresholdDBm, "level in dBm above which the channel counts as busy with --lbt, from -120 to -20")
+	radioDiagnostics := fs.Bool("radio-diagnostics", false, "log the head of each frame with a bad CRC that the bridge receives in the ACK and follow windows of a CSL job (len, rssi, lqi, freqest). Needs bridge firmware that has the records; off by default because it adds many log lines")
+	bridgeFirmwarePath := fs.String("bridge-firmware", "", "image of the bridge firmware that POST /api/bridge/firmware writes to the bridge. The merged image can also start an empty board on a serial port")
 	airtimeLimit := fs.Bool("airtime-limit", false, "ALPHA, not verified on a plant (https://github.com/CappyT/freedo/issues/42): keep the hourly airtime under the ETSI budget, 36 s without --lbt and 100 s with it. The bridge refuses above it, the radio defers router advertisements and CSL bootstrap trains near it and paces the trains. Needs bridge firmware that takes the budget")
 	debugAPI := fs.Bool("debug-api", false, "serve /api/debug/dissect, /api/debug/decrypt and /api/debug/rx; they decrypt any frame a caller sends and stream live traffic (overrides debug_api)")
 	faultTimeDelay := fs.Duration("fault-time-delay", 0, "FAULT INJECTION (test F12): hold our answer to the \"time\" resource back by this long; past 5 s the device discards it and asks again")
@@ -4848,7 +5105,7 @@ flags:
 		die("--lbt-threshold %d: want a level from -120 to -20 dBm", *lbtThreshold)
 	}
 	lbtSetting := cc1101.LBT{Enabled: *lbtOn, ThresholdDBm: int8(*lbtThreshold)}
-	bridgeSet := bridgeSettings{lbt: lbtSetting, airtimeLimit: *airtimeLimit}
+	bridgeSet := bridgeSettings{lbt: lbtSetting, airtimeLimit: *airtimeLimit, radioDiagnostics: *radioDiagnostics}
 	token, err := apiToken(*tokenFile, b, os.LookupEnv)
 	if err != nil {
 		die("%v", err)
@@ -4968,7 +5225,11 @@ flags:
 		}
 	}
 	retryRadio := false
+	updating, bridgeNetwork, updateResult := takeBridgeUpdate()
+	updating = updating && *port != "" && *bridgeFirmwarePath != ""
 	switch {
+	case updating:
+		link, radioFault = radio.NewMock(nil), errBridgeUpdating.Error()
 	case *port != "":
 		var err error
 		link, mode, radioFault, retryRadio, err = openRadio(store, *port, in.CoordinatorEUI(), cfg.CSLPhase, *doTx, *tuneDebug, bridgeSet)
@@ -4989,6 +5250,8 @@ flags:
 
 	d := newDaemon(in, emu, link, !*doTx || radioFault != "", mode)
 	d.radioFault = radioFault
+	d.bridgeFW.init(*bridgeFirmwarePath, *port, updateResult)
+	d.bridgeFW.network, d.bridgeFW.running = bridgeNetwork, updating
 	d.lbt = lbtSetting
 	d.debugAPI = *debugAPI
 	if err := d.attachState(store); err != nil {
@@ -5031,9 +5294,17 @@ flags:
 	go d.run(ctx)
 	go d.storeCalibrations(ctx)
 	go d.storeAirtime(ctx)
+	if updating {
+		go d.updateBridge(ctx, *port)
+	}
 	if retryRadio {
 		go d.retryRadio(ctx, func() error { return probeBridge(store, *port, bridgeSet) })
 	}
+
+	// Armed before the API serves: a signal that follows an API answer always
+	// gets the whole shutdown, the final save included.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 
 	srv := newAPIServer(*addr, serverHandler(token, *healthPublic, *ingress, d.mux()))
 	// An open rx tap would otherwise hold the whole HTTP drain budget.
@@ -5064,8 +5335,6 @@ flags:
 		fmt.Println("every frame from an existing network fails the MIC until the devices are paired or the database is seeded.")
 	}
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	var timeout <-chan time.Time
 	if *duration > 0 {
 		t := time.NewTimer(*duration)
@@ -5081,6 +5350,9 @@ flags:
 	case <-d.radioReady:
 		restart, restartWhy = true, "the radio start"
 		fmt.Println("radio: the bridge opens and configures: restarting to start the live radio")
+	case <-d.bridgeFW.request:
+		restart, restartWhy = true, "the request of a bridge firmware update"
+		fmt.Println("bridge: a firmware update is asked for, restarting without the radio")
 	case s := <-sig:
 		fmt.Printf("interrupted by %s\n", s)
 		// A second signal leaves at once, whatever the shutdown is waiting for.
@@ -5106,7 +5378,9 @@ flags:
 	// final save is the last writer of the state database.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpDrainBudget)
 	defer shutdownCancel()
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: the HTTP handlers did not drain within %s: %v\n", httpDrainBudget, err)
+	}
 	if err := d.saveDesiredStateBefore(time.Now().Add(stateSaveBudget)); err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: persist desired state on shutdown: %v\n", err)
 	}

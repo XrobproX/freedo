@@ -107,23 +107,26 @@ type devicePatch struct {
 }
 
 // deviceLabelPut is the body of PUT /api/install/devices/{ref}/label. It carries
-// the label alone, so the ingress route that reaches it cannot change any other
-// field of the device.
+// the label and the revision token alone, so the ingress route that reaches it
+// cannot change any other field of the device.
 type deviceLabelPut struct {
-	Label string `json:"label"`
+	Rev   *uint64 `json:"rev"`
+	Label string  `json:"label"`
 }
 
 // deviceZonePut is the body of PUT /api/install/devices/{ref}/zone. Like
 // deviceLabelPut it carries one field, the zone the device answers to; null
 // removes the claim.
 type deviceZonePut struct {
-	Zone optInt `json:"zone"`
+	Rev  *uint64 `json:"rev"`
+	Zone optInt  `json:"zone"`
 }
 
 // timezonePut is the body of PUT /api/install/timezone. It carries the IANA
-// zone alone, so the ingress route that reaches it cannot change the identity
-// of the network, which PATCH /api/install also writes.
+// zone and the revision token alone, so the ingress route that reaches it cannot
+// change the identity of the network, which PATCH /api/install also writes.
 type timezonePut struct {
+	Rev      *uint64   `json:"rev"`
 	Timezone optString `json:"timezone"`
 }
 
@@ -131,6 +134,7 @@ type timezonePut struct {
 // and of its flow limit, a subset of installPatch. The route carries no field of
 // the network identity, so the ingress route that reaches it cannot change it.
 type boilerPut struct {
+	Rev                *uint64                 `json:"rev"`
 	BoilerMaxPowerKW   optFloat                `json:"boiler_max_power_kw"`
 	BoilerMinPowerKW   optFloat                `json:"boiler_min_power_kw"`
 	BoilerMaxGasM3H    optFloat                `json:"boiler_max_gas_m3h"`
@@ -175,6 +179,9 @@ type zonePatch struct {
 	// Owner names who owns the zone: "device" or "coordinator". See
 	// tado/zone_owner.go.
 	Owner *string `json:"owner"`
+	// MeasurePush is when the coordinator pushes the measure of an owned zone:
+	// "minute" or "change". Experimental, see tado/zone_measure.go.
+	MeasurePush *string `json:"measure_push"`
 	// PID sets the controller gains kp, ki and kd; null returns the zone to
 	// the default ones.
 	PID optPID `json:"pid"`
@@ -248,6 +255,8 @@ func zoneView(in *tado.Install, z *tado.Zone) map[string]any {
 		"circuit":                  nil,
 		"reporter":                 nil,
 		"measuring_device":         nil,
+		"elected":                  nil,
+		"elected_source":           nil,
 		"open_window_detection":    z.OpenWindowEnabled(),
 		"open_window_duration_sec": z.OpenWindowSeconds(),
 		"early_start":              in.Options.EarlyStart(z.Number),
@@ -255,6 +264,7 @@ func zoneView(in *tado.Install, z *tado.Zone) map[string]any {
 		"device_overlay_end_sec":   nil,
 		"offset_mode":              nil,
 		"owner":                    nil,
+		"measure_push":             nil,
 		"pid":                      nil,
 		"away_temperature_c":       nil,
 		"radiator_w":               nil,
@@ -270,6 +280,7 @@ func zoneView(in *tado.Install, z *tado.Zone) map[string]any {
 		out["offset_mode"] = in.Options.ZoneOffset(z.Number).Mode
 		out["pid"] = in.Options.ZonePID(z.Number)
 		out["owner"] = in.Options.ZoneOwner(z.Number)
+		out["measure_push"] = in.Options.ZoneMeasurePush(z.Number)
 		if c, ok := in.Options.AwayTemperatures[z.Number]; ok {
 			out["away_temperature_c"] = c
 		}
@@ -288,6 +299,10 @@ func zoneView(in *tado.Install, z *tado.Zone) map[string]any {
 	}
 	if z.MeasuringDevice != "" {
 		out["measuring_device"] = normalizeRef(in, z.MeasuringDevice)
+	}
+	if elected, err := in.ElectedDevice(z.Number); err == nil {
+		out["elected"] = hexRef(elected)
+		out["elected_source"] = in.ElectedSource(z.Number)
 	}
 	return out
 }
@@ -717,7 +732,7 @@ func (d *daemon) putInstallDeviceLabel(w http.ResponseWriter, r *http.Request) {
 	}
 	ref := r.PathValue("ref")
 	d.mutateInstall(w, "device", func(store *stateStore) (installResult, any, error) {
-		res, key, err := store.PatchDevice(r.Context(), ref, devicePatch{Label: &p.Label})
+		res, key, err := store.PatchDevice(r.Context(), ref, devicePatch{Rev: p.Rev, Label: &p.Label})
 		if err != nil {
 			return res, nil, err
 		}
@@ -736,7 +751,7 @@ func (d *daemon) putInstallDeviceZone(w http.ResponseWriter, r *http.Request) {
 	}
 	ref := r.PathValue("ref")
 	d.mutateInstall(w, "device", func(store *stateStore) (installResult, any, error) {
-		res, key, err := store.PatchDevice(r.Context(), ref, devicePatch{Zone: p.Zone})
+		res, key, err := store.PatchDevice(r.Context(), ref, devicePatch{Rev: p.Rev, Zone: p.Zone})
 		if err != nil {
 			return res, nil, err
 		}
@@ -754,7 +769,7 @@ func (d *daemon) putInstallTimezone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.mutateInstall(w, "install", func(store *stateStore) (installResult, any, error) {
-		res, err := store.PatchInstall(r.Context(), installPatch{Timezone: p.Timezone})
+		res, err := store.PatchInstall(r.Context(), installPatch{Rev: p.Rev, Timezone: p.Timezone})
 		if err != nil {
 			return res, nil, err
 		}
@@ -773,7 +788,7 @@ func (d *daemon) putInstallBoiler(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mutateInstall(w, "install", func(store *stateStore) (installResult, any, error) {
 		res, err := store.PatchInstall(r.Context(), installPatch{
-			BoilerMaxPowerKW: p.BoilerMaxPowerKW, BoilerMinPowerKW: p.BoilerMinPowerKW,
+			Rev: p.Rev, BoilerMaxPowerKW: p.BoilerMaxPowerKW, BoilerMinPowerKW: p.BoilerMinPowerKW,
 			BoilerMaxGasM3H: p.BoilerMaxGasM3H, BoilerMinGasM3H: p.BoilerMinGasM3H, FuelUnit: p.FuelUnit,
 			FlowLimitC: p.FlowLimitC, FlowDefaultCurve: p.FlowDefaultCurve, FlowAutoAdapt: p.FlowAutoAdapt, NoBoiler: p.NoBoiler,
 			FlowCurves: p.FlowCurves, OutdoorMaxAgeSec: p.OutdoorMaxAgeSec, FlowHysteresisC: p.FlowHysteresisC,
@@ -1082,12 +1097,20 @@ func (d *daemon) installRoutes(m *http.ServeMux) {
 	m.HandleFunc("PUT /api/install/network_key", d.putInstallNetworkKey)
 	m.HandleFunc("PUT /api/install/timezone", d.putInstallTimezone)
 	m.HandleFunc("PUT /api/install/boiler", d.putInstallBoiler)
+	m.HandleFunc("POST /api/install/import/preview", d.postCloudImportPreview)
+	m.HandleFunc("POST /api/install/import", d.postCloudImport)
+	m.HandleFunc("POST /api/install/import/login", d.postCloudLogin)
+	m.HandleFunc("GET /api/install/import/login", d.getCloudLogin)
+	m.HandleFunc("DELETE /api/install/import/login", d.deleteCloudLogin)
+	m.HandleFunc("POST /api/install/import/read", d.postCloudRead)
 	m.HandleFunc("GET /api/install/devices", d.getInstallDevices)
 	m.HandleFunc("POST /api/install/devices", d.postInstallDevice)
 	m.HandleFunc("GET /api/install/devices/{ref}", d.getInstallDevice)
 	m.HandleFunc("PATCH /api/install/devices/{ref}", d.patchInstallDevice)
 	m.HandleFunc("PUT /api/install/devices/{ref}/label", d.putInstallDeviceLabel)
 	m.HandleFunc("PUT /api/install/devices/{ref}/zone", d.putInstallDeviceZone)
+	m.HandleFunc("GET /api/install/devices/{ref}/interface_module", d.getInstallDeviceInterfaceModule)
+	m.HandleFunc("PUT /api/install/devices/{ref}/interface_module", d.putInstallDeviceInterfaceModule)
 	m.HandleFunc("GET /api/install/devices/{ref}/removal", d.getInstallDeviceRemoval)
 	m.HandleFunc("DELETE /api/install/devices/{ref}", d.deleteInstallDevice)
 	m.HandleFunc("GET /api/install/zones", d.getInstallZones)

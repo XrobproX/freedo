@@ -198,7 +198,8 @@ func TestIngressAdminRoutes(t *testing.T) {
 	h := accessHandlerWith(testAPIToken, false, true, admins, okHandler())
 	bearer := "Bearer " + testAPIToken
 	const lan = "192.0.2.10:50000"
-	for _, pair := range []string{"GET /api/state/export", "POST /api/state/import", "POST /api/radio/calibrate"} {
+	for _, pair := range []string{"GET /api/state/export", "POST /api/state/import", "POST /api/radio/calibrate",
+		"PUT /api/install/devices/entry/interface_module"} {
 		method, path, _ := strings.Cut(pair, " ")
 		for _, tc := range []struct {
 			name, peer string
@@ -267,14 +268,19 @@ func TestIngressAdminRoutesFailClosed(t *testing.T) {
 	}
 }
 
-// The class is exactly the export, the import and the receiver calibration. A
+// The class is exactly the export, the import, the receiver calibration, the bridge firmware with its
+// image and its link, the interface module id of a wall thermostat and the import from the tado cloud. A
 // new pair is a decision about access: it must change this list too.
 func TestIngressAdminRoutesAreExactlyTheAdminRoutes(t *testing.T) {
 	var got []string
 	for _, rt := range ingressAdminRoutes {
 		got = append(got, rt.method+" /"+strings.Join(rt.segments, "/"))
 	}
-	want := []string{"GET /api/state/export", "POST /api/state/import", "POST /api/radio/calibrate"}
+	want := []string{"GET /api/state/export", "POST /api/state/import", "POST /api/radio/calibrate",
+		"POST /api/bridge/firmware", "GET /api/bridge/firmware/image", "POST /api/bridge/link",
+		"PUT /api/install/devices/{ref}/interface_module",
+		"POST /api/install/import/login", "GET /api/install/import/login", "DELETE /api/install/import/login",
+		"POST /api/install/import/read", "POST /api/install/import"}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("admin routes = %v, want %v", got, want)
 	}

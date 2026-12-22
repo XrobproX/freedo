@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { act } from '#lib/actions.ts';
-	import { boilerFaults, burnerHours, burnerState, canSetFlow, flowDrivers, flowInRange, outsideTemp } from '#lib/boiler.ts';
+	import { boilerDataStale, boilerFaults, burnerHours, burnerState, canSetFlow, flowDrivers, flowInRange, outsideTemp, reportUnix } from '#lib/boiler.ts';
 	import { data } from '#lib/data.svelte.ts';
 	import { fmt, t, type Key } from '#lib/i18n.svelte.ts';
 	import GasMeter from '#lib/GasMeter.svelte';
@@ -12,6 +12,9 @@
 
 	const boiler = $derived(data.boiler);
 	const faults = $derived(boilerFaults(boiler));
+	const dataStale = $derived(boilerDataStale(boiler));
+	const reportAt = $derived(reportUnix(boiler?.ReportAt));
+	const demandAt = $derived(reportUnix(boiler?.CircuitDemandAt));
 	const burner = $derived(boiler ? burnerState(boiler) : 'unknown');
 	// The screen takes the colour of what the boiler does: fault first, then a running burner.
 	const fill = $derived(faults.state === 'fault' ? 'fault' : burner === 'on' ? 'heating' : 'off');
@@ -70,6 +73,7 @@
 						<span class="value">{fmt.number(boiler.FlowC, 1)}<small>°</small></span>
 					{/if}
 					<span class="label">{t('boiler.flow')}</span>
+					{#if reportAt !== null}<span class="age" data-testid="report-age">{t('boiler.lastReport', { ago: fmt.ago(reportAt, data.now) })}</span>{/if}
 				</div>
 				{#if boiler.ModulationPct !== null}
 					<div class="modulation">
@@ -90,7 +94,10 @@
 				{#if !boiler.Present}
 					<p class="notice tone-off" role="status"><Icon name="warning" /><span>{t('boiler.notReported')}</span></p>
 				{/if}
-				<!-- The banner of every page names the fault codes. Here the page says what a code is. -->
+				{#if dataStale}
+					<p class="notice tone-warning" role="status" data-testid="data-stale"><Icon name="warning" /><span>{t('boiler.dataStale')}</span></p>
+				{/if}
+				<!-- The banner of every page names the fault with its codes. Here the page says what a code is. -->
 				{#if faults.state === 'fault' && faults.codes.length > 0}
 					<p class="notice tone-fault" data-testid="fault-meaning"><Icon name="fault" /><span>{t('boiler.faults.meaning')}</span></p>
 				{/if}
@@ -100,7 +107,10 @@
 					<ul class="list">
 						<li class="list-row"><span class="list-main list-label">{t('boiler.controlSetpoint')}</span><span class="list-value num">{fmt.degrees(boiler.ControlSetpointC)}</span></li>
 						<li class="list-row"><span class="list-main list-label">{t('boiler.maxCh')}</span><span class="list-value num">{fmt.degrees(boiler.MaxChSetpointC)}</span></li>
-						<li class="list-row"><span class="list-main list-label">{t('boiler.demand')}</span><span class="list-value num">{fmt.pct(boiler.CircuitDemandPct)}</span></li>
+						<li class="list-row">
+							<span class="list-main"><span class="list-label">{t('boiler.demand')}</span>{#if demandAt !== null}<span class="list-sub" data-testid="demand-age">{t('boiler.demandReported', { ago: fmt.ago(demandAt, data.now) })}</span>{/if}</span>
+							<span class="list-value num">{fmt.pct(boiler.CircuitDemandPct)}</span>
+						</li>
 						<li class="list-row">
 							<span class="list-main list-label">{t('boiler.pressure')}</span>
 							<span class="list-value num">{boiler.ChPressureBar === null ? '-' : fmt.number(boiler.ChPressureBar, 1) + ' bar'}</span>
@@ -265,6 +275,12 @@
 	.label {
 		font-size: 0.9375rem;
 		font-weight: var(--weight-semibold);
+	}
+
+	.age {
+		margin-top: 0.25rem;
+		font-size: 0.8125rem;
+		opacity: 0.8;
 	}
 
 	.modulation {

@@ -13,7 +13,10 @@ export type AlertKey =
 	| 'deviceOffline'
 	| 'deviceFault'
 	| 'deviceWarning'
-	| 'windowUndelivered';
+	| 'windowUndelivered'
+	| 'setInterfaceModule'
+	| 'boilerFault'
+	| 'heatDemandLost';
 
 export interface ZoneState {
 	state: StateKey;

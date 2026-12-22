@@ -20,6 +20,7 @@ sends nothing.
 | `--lbt` | Listen before the first frame of a CSL job and defer the job while the channel is busy. Default off. Needs bridge firmware with `CMD_LBT`. See [Listen before talk](#listen-before-talk). |
 | `--lbt-threshold <dBm>` | Level above which the channel counts as busy with `--lbt`, from -120 to -20. Default -80. |
 | `--airtime-limit` | Alpha, not verified on a plant ([status](https://github.com/CappyT/freedo/issues/42)). Keep the hourly airtime under the ETSI budget, 36 s, or 100 s with `--lbt`. Default off. Needs bridge firmware that takes the budget. See [Airtime budget](#airtime-budget). |
+| `--radio-diagnostics` | Log the head of each frame with a bad CRC that the bridge receives in a CSL job. Default off. Needs bridge firmware with `CMD_BADFRAMES`. See [Bad-CRC frames in the log](#bad-crc-frames-in-the-log). |
 | `--debug-api` | Enable the debug routes. |
 | `--version` | Print the build stamp. |
 
@@ -54,7 +55,7 @@ The file declares `version: 2` and these keys:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `serial_port` | empty | Serial port of the bridge. Empty means no radio. |
+| `serial_port` | empty | Serial port of the bridge, or `tcp://<host>` for its Wi-Fi link, with the key in the environment variable `FREEDO_BRIDGE_KEY`. Empty means no radio. |
 | `http_listen` | `127.0.0.1:8080` | Listen address of the API. |
 | `api_token_file` | empty | File with the bearer token. |
 | `database` | `freedo-state.db` beside the file | Database of the installation and the desired state. |
@@ -232,7 +233,7 @@ room form the last group, No room. The page and the settings of a room do these 
 - In the settings of a room, for each device of the room: rename it, move it to another room or to No
   room, restart it, and remove it from the installation. The settings of No room do the same for the
   devices in no room.
-- A restart asks first. It queues `POST /api/nodes/{id}/reboot` for a valve or the wall thermostat, and
+- A restart asks first. It queues `POST /api/nodes/{id}/reboot` for a valve, wall thermostat or wireless sensor, and
   the page shows the messages that wait for the device. The device restarts about 5 seconds after it
   receives the command, does not answer for about a minute, and joins again with its stored key. The
   daemon needs a zone id for the command: a device in no room that never named one gets `id required`.
@@ -240,7 +241,11 @@ room form the last group, No room. The page and the settings of a room do these 
   heat source of a circuit cannot be removed. The delete sends no frame, and the device keeps talking on
   the network.
 - In the settings of a room: choose the circuit and the demand reporter, and add a device that the
-  installation already holds. A room takes a device that is in no room. The wall
+  installation already holds. A room that a device owns and that names no demand reporter still
+  has one: freedo elects the measuring device of the room, else a wireless sensor, else the wall
+  thermostat, else the first device of the room. That device measures the room, and the install
+  check names it in a warning. When that device leaves the room, freedo elects the next one at the
+  next reload. A room takes a device that is in no room. The wall
   thermostat is the exception: it can be in the hot water room and in one heated room.
 - In the settings of a heated room, under Room temperature: one list chooses who measures the room,
   a device of the room or the Home Assistant thermometer. A device becomes the measuring device and
@@ -267,7 +272,12 @@ The page Boiler setup, from the button at the top of the Boiler page, writes the
 `PUT /api/install/boiler`: the fuel, the output and the fuel flow at full and at no modulation, the
 highest flow temperature, the default weather curve, a curve per circuit, the adaptation and the
 timing of the flow limit. Each section says where the manual of the boiler lists the values. The page
-draws the curve that the daemon serves, with the outdoor temperature of now.
+draws the curve that the daemon serves, with the outdoor temperature of now. The timing defaults are
+2 C and 2 hours: each change of the served limit makes the wall thermostat reread its config and
+answer `5.03` to zone measures for minutes, so a shorter interval costs room control. The interval
+spaces the steps of a curve. A raise after a room stays cold, the return to the manual limit after a
+stale outdoor reading and the first change after a daemon start apply at once. After a start, a curve
+circuit keeps its served limit until the first outdoor push arrives or the outdoor max age passes.
 
 A room screen judges the air comfort from the temperature and the humidity of the room. The ranges are
 the heating-season values of EN 16798-1 category II: 20 to 24 C and 30 to 60 % humidity. From 70 % the
@@ -337,13 +347,15 @@ fixed address `172.30.32.2`. The developer documentation for apps tells an app t
 connections from that address only and to treat the user as authenticated. The daemon follows it:
 
 - The flag `--ingress` makes the daemon accept the calls of the dashboard from the connection address
-  `172.30.32.2` without a token. Only the 59 method and path pairs of
+  `172.30.32.2` without a token. Only the 66 method and path pairs of
   [`internal/daemon/ingress_routes.json`](../internal/daemon/ingress_routes.json) qualify. They include
   the installation and pairing calls of the pages Rooms and devices and First setup, so those pages need no token
   under the add-on. Every other request from that address needs the token. [SECURITY.md](../SECURITY.md#home-assistant-ingress) lists
   the pairs and what a user can do with them.
-- The export and the import of the state and `POST /api/radio/calibrate` are not among them. They
-  are the 3 pairs of
+- The export and the import of the state, `POST /api/radio/calibrate`, `POST /api/bridge/firmware`,
+  `GET /api/bridge/firmware/image`, `POST /api/bridge/link`,
+  `PUT /api/install/devices/{ref}/interface_module` and the import from the tado cloud are not among
+  them. They are the 12 pairs of
   [`internal/daemon/ingress_admin_routes.json`](../internal/daemon/ingress_admin_routes.json): from the
   gateway address the daemon serves them without a token only to a Home Assistant administrator. It
   reads the user from `X-Remote-User-Id`, which the Supervisor sets, and asks Home Assistant through
@@ -355,9 +367,9 @@ connections from that address only and to treat the user as authenticated. The d
 - Every other source still needs the token: other apps, the host, the LAN, and the published port 18080.
 - The daemon compares the method and the exact path, and reads the address of the TCP connection. A
   header such as `X-Forwarded-For` or `X-Ingress-Path` has no effect. `X-Remote-User-Id` counts for the
-  2 backup pairs only, and only on a connection from the gateway address.
+  12 administrator pairs only, and only on a connection from the gateway address.
 
-For the 59 pairs the daemon does not tell the Home Assistant users apart. Every user who can
+For the 66 pairs the daemon does not tell the Home Assistant users apart. Every user who can
 open the panel can use those calls, and the project accepts this. Home Assistant lets every user open an ingress session, so the
 add-on option `panel_admin` (default `true`) hides only the sidebar entry. The Supervisor adds the
 headers `X-Remote-User-Id`, `X-Remote-User-Name` and `X-Remote-User-Display-Name`, and none of them
@@ -408,6 +420,32 @@ Do these steps in order. Stop at the first step that fails.
 The session is good when: the receive loop never stops, no answer is duplicated, the counters
 only increase after a restart, the API state agrees with the received messages, and the CSL
 queue stays bounded and can be emptied.
+
+## Take a plant back from the commercial bridge
+
+A plant that ran on the commercial bridge again, for a test or a firmware update of a device, comes
+back as in the first session: switch the commercial bridge off, then start the daemon with `--tx`.
+The order matters: a daemon that hears the bridge after its start transmits nothing for the rest of
+the run (`bridgePresent` in [API.md](API.md)).
+
+The devices keep the network key and the address of the coordinator, so they answer at once. The
+cloud wrote its own documents while it had the plant. Each device holds them until it reads
+`d/config` again, and it does that by itself. On a plant of 9 devices, after one day on the
+commercial bridge (2026-12-03):
+
+- Every device acknowledged a wake-up train in the first 30 s.
+- The wall thermostat reset the notifications under the tokens that the daemon stored: see
+  [Lost zone observations](#lost-zone-observations). It read `d/config` and its zone documents 14
+  minutes after the start and registered every zone again, with no reboot. It reported fallback 3
+  for each zone for about 30 s.
+- The valves read `d/config` and their zone document between 2 and 40 minutes after the start.
+  Until its read, a valve that the cloud made the owner of its zone runs its own controller on its
+  own sensor, whatever the daemon pushes: see "Coordinator as zone owner" in [API.md](API.md).
+  After the read it reports zone control mode 1 for 4 s to 2 minutes, then it follows the measure
+  of the daemon.
+- The read brings back the temperature offset that the daemon stores for the device. Compare the
+  temperature of each device with the room after the read. `POST /api/nodes/{id}/config` with
+  `calibOffset` writes a new offset.
 
 ## Radio calibration
 
@@ -490,7 +528,11 @@ Read the state in `GET /api/health`: `calibrated` and `calibration.state`, which
 setup shows the same count. The count stays at 0 until a device is paired and talks. If it stays at
 0 after that, the bridge hears nothing: check the board and the antenna.
 
-To measure again, for example after you change the bridge, press Calibrate again on the page First
+The database holds one value, and it belongs to one board. A value from a CC1101 board does not fit
+an SX1276 board or the other way round, because the two count from another crystal offset. Measure
+again after each change of the board: the daemon does not see the change by itself.
+
+To measure again, press Calibrate again on the page First
 setup, or call `POST /api/radio/calibrate`. Under the add-on, only a Home Assistant administrator
 can do this without the token. The daemon forgets the stored value, the radio sets the register back
 to 0x34, and then it measures. The log shows `receiver calibration: stored value forgotten, FSCTRL0
@@ -536,10 +578,32 @@ daemon keeps running as with no bridge, in dry-run, and `GET /api/health` answer
 bridge firmware v2.10 found, v2.11 or later required: flash firmware/cc1101_bridge, see docs/OPERATION.md (Bridge firmware level)
 ```
 
+A bridge with the command `FLASH` takes a new firmware from the daemon: see
+[Update over the link](../firmware/cc1101_bridge/README.md#update-over-the-link).
+`--bridge-firmware <image>` names the image. The dashboard then shows the installed and
+the available build under Settings. An update restarts the daemon twice, and the radio is off
+between the two restarts. The API answers in that time.
+
+With the merged image, the dashboard also installs the first firmware on a board at a serial port:
+an empty ESP32, one with other software, or a bridge whose firmware is too old for the update over
+the link. The daemon then writes the bootloader, the partition table and the application through the
+ROM loader of the chip and checks them in the flash. The stored Wi-Fi settings stay. The add-on
+brings the merged image: set `serial_port`, then open Settings in the dashboard.
+
+Settings also sets up a board on USB at the computer with the browser. The page writes the firmware
+with Web Serial, which needs HTTPS and Chrome, Edge or Firefox 151 or later. For the Wi-Fi mode it gives
+the bridge the network and a new key, and the password does not leave the computer.
+
+Under the add-on freedo then moves to the Wi-Fi link by itself: it checks that it reaches the bridge,
+writes `bridge_address` and `bridge_key` into its own options through the Supervisor and restarts. A
+bridge on the serial port moves in the same way with "Move the radio bridge to Wi-Fi". A bridge that does
+not join the network stays on USB. To go back to USB, empty `bridge_address`. Outside the add-on the page
+shows the address and the key, for `--port tcp://<address>` and `FREEDO_BRIDGE_KEY`.
+
 Fix: flash firmware v2.11 or later, see the
 [firmware README](../firmware/cc1101_bridge/README.md#flash-a-released-image), and restart the
-daemon. A bridge that answers at neither 230400 nor 921600 baud stops the start with a message
-that names both rates.
+daemon. A board that answers at neither 230400 nor 921600 baud does not stop the daemon: it runs as
+with no bridge, `radioError` names both rates, and it tries the port again every minute.
 
 A v2.11 build from before the per-minute airtime buckets reports the level v2.11, but it answers
 `CMD_AIRTIME` with 8 bytes and refuses the load. The daemon then runs as with no bridge, like for an
@@ -680,6 +744,81 @@ own count. So a load never lowers the count, also when the open did not reset th
 `CMD_AIRTIME` with no payload reads the count: `used` and the budget in force (0 means no cap) in milliseconds as `uint32` big endian, then the 61
 buckets as `uint16` big endian in milliseconds, oldest first.
 
+## Zone measure pushes
+
+A zone that the coordinator owns gets a measure push for each member once a minute. Each push is a
+`CON PUT z/p?lid=N` that the member answers with `2.05`. On a plant with 9 members this was 25
+attempts a minute and 76 % of the transmit time, because a member can answer late or answer `5.03`
+while it reads its zone documents. The daemon ends a push round early in three cases:
+
+- The member acked the frame at MAC level and sent no answer in the follow window. The daemon does
+  not repeat the push. The next minute carries the new value. A push with no valid MAC ACK keeps
+  its retries, 4 attempts in all.
+- The member answers `5.03`. The daemon sends no retry and no new message id to that member until
+  the next minute.
+- The member answers `2.05` late, under the message id of one of its last 8 pushes within 5
+  minutes. The daemon counts the push as delivered, also when a newer push to the zone went out
+  since.
+
+`downlink.measure` in `GET /api/health` counts these ends: `ackedNoAnswer`, `busy` and `late`.
+Each `busy` push also counts in `downlink.dropped`. An `ackedNoAnswer` round counts only in its
+own counter. A late answer counts the push as delivered and takes it out of `downlink.dropped`, so
+`downlink.delivered` plus `downlink.dropped` never exceeds `downlink.sent`. The downlink history of
+a node shows the reasons `acked-no-answer`, `coap-5.03` and `late-answer`. A rise of `busy` after a
+change of the flow limit shows members that re-read their config.
+
+A member that acks 10 rounds in a row with no answer shows in the daemon log as `zone N: <label>
+acked 10 zone measures in a row with no answer`. The daemon logs one line more when the member
+answers again: `zone N: <label> answered a zone measure again after M in a row with no answer`. It
+logs no line for the rounds between. Use these lines to find the members that never answer.
+
+The zone option `measure_push` is experimental. Set `change` on one zone to test it: the daemon
+pushes only when the zone temperature moved by more than 0.10 C or the demand by more than 10
+points since the last push, or the demand reached 0 or 100, and at least every 5 minutes. These are
+the thresholds of the firmware of an owner. The default is `minute`. Compare `downlink.measure` and
+`airtime` of the zone before and after, and check that the log has no `entered fallback` line and no
+`reports zone control mode 1` line for a member of the zone. A member that reports `0182` = 1 has
+lost the zone measure and runs on its own sensor. Set the option with
+`PATCH /api/install/zones/{n}`: see [Zone options](API.md#zone-options). The dashboard does not
+show it.
+
+## Lost zone observations
+
+The wall thermostat keeps one observe subscription for each zone that the coordinator owns. It
+can lose one and not register again: the boiler then ignores that zone, because the thermostat
+holds the last demand of the zone with no end. The thermostat answers each notification under
+the lost token with an empty RST. The daemon reads that RST:
+
+- `warning: zone N: <label> reset a notification under tok=XX: it no longer observes the zone`.
+  The observer is lost. The daemon sends it no notification and drops its queued notifications.
+  `GET /api/zones` shows `lost: true` and `lostSince` for it.
+- `warning: zone N: <label> no longer observes the zone: its token XX now belongs to zone M`.
+  The device registered zone M under the token that its observer of zone N held. The thermostat
+  matches a notification by the token alone, and its tokens start again at `01` after a reboot:
+  a notification of zone N under that token would be taken as the measure of zone M. The
+  observer of zone N is lost, as after an RST, until zone N registers again.
+- `zone N: <label> observes the zone again after M min`. A new registration cleared the lost
+  mark.
+- `warning: zone N: <label> has not observed the zone for 35 min: the boiler does not follow this
+  zone`. The observer stayed lost for 35 minutes (Max-Age 1800 s, 15 s and a margin), counted
+  from the later of the lost mark and the start of the daemon. The alert `heatDemandLost` is in
+  `alerts` of `GET /api/health`, with the zone numbers in `zones`, until the zone registers
+  again.
+- `warning: rebooting <label> to restore its zone observations`. The daemon queued a reboot of
+  the wall thermostat, as `POST /api/nodes/{id}/reboot` does. A reboot is the repair known for a
+  thermostat that registers nothing: it reloads its observe table. The daemon reboots one device
+  at most once in 2 hours. It stores the time of the reboot, so a restart of the daemon keeps
+  the 2 hours. It queues no reboot while the queue of the device still holds one.
+- `warning: <label> holds lost zone observations and is not rebooted: <reason>`. The daemon logs
+  the reason once. It is one of: the device is not a wall thermostat, transmit is not allowed,
+  automatic writes are off (`--no-auto-queue`), the device is offline, or the reboot cannot be
+  queued (a thermostat of several zones needs its logical id: send one report, or use
+  `POST /api/nodes/{id}/reboot` with `{"id": N}`).
+
+The daemon also logs the payload of each `PUT d/<serial>/err` that a device addresses to the
+coordinator: `<label> PUT d/<serial>/err: 01a3=00000000 ...`, the tags and the hex of each
+value. A CoAP retransmission of the same message gives no second line.
+
 ## Listen before talk
 
 `--lbt` is experimental and the add-ons do not offer it. On a 9-device plant with no other 868 MHz
@@ -699,6 +838,54 @@ tries and the daemon sends it again after 2 s. `GET /api/health` shows `lbt` wit
 `thresholdDbm` and `busy`, the number of jobs and bursts that found the channel busy since the
 daemon started. The reason for the default and for the Enhanced ACK, which has no listen, is in
 [Channel access](PROTOCOL.md#channel-access).
+
+## Bad-CRC frames in the log
+
+A queued CSL job listens twice: 50 ms for the Enhanced ACK of the device, then 500 ms for its
+answer. The chip passes a frame with a bad PHY CRC to the ESP32, and the ESP32 drops it. With
+bridge firmware that has `CMD_BADFRAMES` and with `--radio-diagnostics` (add-on option
+`radio_diagnostics`), the daemon logs the head of each such frame, at most 4 per window and job.
+The option is off by default: a noisy channel can log up to 8 lines for each job. Turn it on to
+look for a link problem, for example a node that often ends with `CSLTX received invalid
+Enhanced ACK` or with no ACK, and turn it off again afterwards:
+
+```text
+csl ack node=Camera: dropped CRC-failed frame len=29 seq=17 src=a1b2c3d4e5c51b00 src_node=Camera dst=1122334455c51b00 dst_node=bridge rssi=-85.5 lqi=12 freqest=-13 head=42ee17
+csl follow node=Camera: dropped CRC-failed frame len=61 seq=41 src=a1b2c3d4e5c51b00 src_node=Camera dst=1122334455c51b00 dst_node=bridge rssi=-96.0 lqi=5 freqest=8 head=69ec41
+```
+
+- The first word after `csl` is the window: `ack` (the 50 ms after the Data frame) or `follow` (the
+  500 ms after the ACK). `node` is the node of the job.
+- `len` is the length byte of the frame as the chip received it. A bit error can change it. The
+  Enhanced ACK of a device has length 29.
+- `seq`, `src` and `dst` come from the header of the frame. `src` and `dst` are the EUI in the
+  16 hex digits of its air order, as the daemon prints it at start, or a short address in 4 hex
+  digits. `src_node` and `dst_node` name the address when it is the target of the job or the
+  bridge. A neighbour network or a node that the job does not target has no name: its `src` shows
+  who sent the frame. A node has the same `src` in every line. The bridge keeps 23 bytes and a
+  secured frame (`69ec`, `79ec`) is encrypted from byte 16, so its `src` has the 5 bytes of the
+  node and the 3 bytes that every node shares, as the daemon prints them for a node.
+- The bridge reads the header from the bytes that it received, and a bit error can damage them. The
+  daemon prints what the bytes say. A `?` means that the header is too short, that its frame control
+  is reserved or of another type than data, ACK, beacon or command, or that the address lies in the
+  encrypted part of a secured frame. The line stays.
+- `head` is the 3 bytes after the length byte, in hex. `42ee` starts an Enhanced ACK and `69ec` or
+  `79ec` a Data frame. The third byte is the MAC sequence.
+- `rssi` is in dBm, `lqi` is the CC1101 link quality (lower is better) and `freqest` is the
+  residual carrier offset in FSCTRL0 units.
+
+An `ack` line with `len=29` and `head=42ee` goes with `CSLTX received invalid Enhanced ACK`
+(status `0x17`): the device sent its ACK and the frame arrived damaged. The device was awake at
+the predicted sample, so the bridge does not count an anchor miss for the job. Compare `rssi`
+across nodes to see whether a node has a weak return path.
+
+With the option on, the daemon asks for the records at every start. A bridge from before
+`CMD_BADFRAMES` answers `0xE0` and the daemon runs without the lines, with no error. A bridge from
+before the header record (release 0.12.0-beta.12) refuses the level that carries the header. The
+daemon then asks for the short record, and the lines have no `seq`, `src` and `dst`. With the option off,
+the daemon sends nothing about the records and the bridge keeps them off. The banner is `v2.11` in both
+cases: to get the lines, flash the firmware of the release of the daemon, see
+[Bridge firmware level](#bridge-firmware-level). The records exist for queued jobs only.
 
 ## Synthesizer lock
 
@@ -773,6 +960,55 @@ What the daemon does with a lost reply:
 - It ends the radio loop only when one kind of exchange, the queue poll or the receive window,
   failed every time for 30 s. A failed port ends the loop at once. The supervisor then
   restarts the daemon.
+
+## Radio log lines
+
+The daemon writes one `csl tx` line for each CSL job that the bridge ends, and one `csl follow` line
+for each valid frame that comes back in the follow window of a job that waits for an answer.
+
+- `csl tx` has `node`, `short`, `queue`, `bootstrap`, `sent` (frames sent), `ack` (an Enhanced ACK
+  came back), `follow` (frames in the follow window), `dropped` (frames with a bad PHY CRC in
+  that window), `reason`, `error` (only when the job failed) and, last, `mid`: the CoAP MID of the
+  queued downlink, `-` for a job that is no queued downlink. The error "invalid Enhanced ACK" means that
+  the bridge received a frame with bit errors in the ACK window. The frame can come from another
+  node, so it does not prove that the device had the frame. The downlink is retried.
+  `GET /api/health` counts the lines with `sent` above 0 for each device in `link`, and sets
+  `weak` when less than 80 % of at least 20 transmissions of the last hour had `ack=true`.
+- `csl follow` has `node`, `request` (the URI of the job), `response` (the URI of the answer), `code`,
+  `mid` (the MID of the answer), `mid-match` and `token-match` (the answer carries the MID and the
+  token of the request; compare `mid` with the `mid` of the `csl tx` line),
+  `tlv` and, last, `src`: the label, the serial or the short address of the node that sent the frame.
+  A frame that is no CoAP answer shows `non-coap` and the class of the frame, and `src` when the
+  frame has a readable source. An answer whose `mid-match` is false and whose `src` is another node
+  than `node` is the answer of a different request.
+
+## Boiler data not updated
+
+Symptom: the dashboard shows "Boiler data not updated: check the boiler" on the home page and
+on the boiler page. `GET /api/boiler` has `DataStale` true. The Home Assistant binary sensor
+Boiler data not updated is on. It is a boiler problem, not a radio link problem: the Communication
+warning sensors stay off.
+
+The daemon sets `DataStale` when the plant has a boiler (`no_boiler` is off), the heat source
+thermostat is reachable, a circuit demands heat (`4080` above 0), and no `hvac/mon` report
+changed a value for more than 70 minutes since the demand began or the last change. A plant with
+no demand never raises it: an idle plant sends no `hvac/mon` report for hours.
+
+A thermostat that never sent an `hvac/mon` report and has no OpenTherm interface module id
+raises the alert `setInterfaceModule` instead. Neither clock survives a restart, so the time the
+daemon was down is not counted. After a restart within 10 minutes that restores a demand above 0,
+the demand clock starts at the start. Otherwise it starts with the first demand report, which the
+thermostat sends on a change.
+
+Cause: the thermostat keeps the last boiler values when the OpenTherm link to the boiler is
+lost, and it sends them again unchanged. A boiler that is off, in a fault state with no OpenTherm
+fault bit, or disconnected from the thermostat looks the same from the radio side.
+
+Fix: check the boiler display and the OpenTherm cable. The flag clears at the next `hvac/mon`
+report that changes a value, and when the demand falls to 0. This is a warning, not a fault: the
+daemon does not change its control because of it. During a heating day the longest gap between two
+`hvac/mon` reports was 17.5 minutes: see [the report repeat](PROTOCOL.md#delta-reports). The limit
+of 70 minutes allows two missed 30 minute repeats and a margin.
 
 ## Pairing a device
 

@@ -58,6 +58,14 @@ const (
 	// and a member seen on air went back to its own sensor between pushes 3 to
 	// 5 minutes apart.
 	ownerPushEvery = ownerStep
+	// The change push mode (tado.MeasurePushChange) sends when the zone
+	// temperature moved by more than ownerPushCenti or the demand by more than
+	// ownerPushPct since the last push, or the demand reached 0 or 100, and at
+	// least every ownerPushMaxAge. These are the thresholds of the owner
+	// firmware (V 0x2ed40).
+	ownerPushCenti  = 10
+	ownerPushPct    = 10
+	ownerPushMaxAge = 5 * time.Minute
 )
 
 // ownerSample is one temperature the controller read, for Tref.
@@ -77,7 +85,11 @@ type zoneOwner struct {
 	haveOut  bool
 	evalAt   time.Time
 	pushedAt time.Time
-	lost     bool // no temperature at the last step, logged once
+	// pushedCenti and pushedPct are the temperature and the demand of the last
+	// push.
+	pushedCenti int
+	pushedPct   int
+	lost        bool // no temperature at the last step, logged once
 }
 
 // update steps the controller with the setpoint sp and the temperature t, both
@@ -104,6 +116,23 @@ func (x *zoneOwner) update(pid tado.ZonePID, spC, tC float64, now time.Time) int
 	return int(math.Round(min(max(out, 0), 100)))
 }
 
+// pushDue reports whether the measure goes to the members of the zone now.
+// changed tells that the step moved the measure. In the minute mode a changed
+// measure goes at once and an unchanged one every ownerPushEvery. In the change
+// mode only a move past the thresholds goes, and an unchanged measure every
+// ownerPushMaxAge.
+func (x *zoneOwner) pushDue(mode string, tC float64, pct int, changed bool, now time.Time) bool {
+	if mode != tado.MeasurePushChange {
+		return changed || now.Sub(x.pushedAt) >= ownerPushEvery
+	}
+	if x.pushedAt.IsZero() || now.Sub(x.pushedAt) >= ownerPushMaxAge {
+		return true
+	}
+	dCenti, dPct := int(math.Round(tC*100))-x.pushedCenti, pct-x.pushedPct
+	return max(dCenti, -dCenti) > ownerPushCenti || max(dPct, -dPct) > ownerPushPct ||
+		(dPct != 0 && (pct == 0 || pct == 100))
+}
+
 // reset zeroes the controller state, as the valve does when it reads the zone
 // document.
 func (x *zoneOwner) reset() {
@@ -113,6 +142,24 @@ func (x *zoneOwner) reset() {
 // tickZoneOwners steps the controller of every owned zone and logs the
 // zone-plane requests the members addressed to us.
 func (d *daemon) tickZoneOwners(e *tado.EmuState) {
+	for _, s := range e.TakeMeasureSilence() {
+		if s.Silent {
+			log.Printf("zone %d: %s acked %d zone measures in a row with no answer", s.Zone, s.Device, s.Rounds)
+			continue
+		}
+		log.Printf("zone %d: %s answered a zone measure again after %d in a row with no answer", s.Zone, s.Device, s.Rounds)
+	}
+	for _, ev := range e.TakeObserverEvents() {
+		if ev.Lost && ev.TokenZone != 0 {
+			log.Printf("warning: zone %d: %s no longer observes the zone: its token %s now belongs to zone %d", ev.Zone, ev.Device, ev.Token, ev.TokenZone)
+			continue
+		}
+		if ev.Lost {
+			log.Printf("warning: zone %d: %s reset a notification under tok=%s: it no longer observes the zone", ev.Zone, ev.Device, ev.Token)
+			continue
+		}
+		log.Printf("zone %d: %s observes the zone again after %d min", ev.Zone, ev.Device, int(ev.After/time.Minute))
+	}
 	for _, r := range e.TakeOwnerRequests() {
 		body := ""
 		if r.Body != "" {
@@ -236,7 +283,7 @@ func (d *daemon) stepZoneOwner(e *tado.EmuState, inst *tado.Install, z *tado.Zon
 		d.requestQueuedDispatch(o.Target)
 		log.Printf("zone %d owner: notify %s tok=%s obs=%d %.2f C demand %d%%", z.Number, o.Device, o.Token, o.Seq, tC, pct)
 	}
-	if !changed && now.Sub(x.pushedAt) < ownerPushEvery {
+	if !x.pushDue(inst.Options.ZoneMeasurePush(z.Number), tC, pct, changed, now) {
 		return
 	}
 	members, err := inst.ZoneMembers(z.Number)
@@ -252,7 +299,7 @@ func (d *daemon) stepZoneOwner(e *tado.EmuState, inst *tado.Install, z *tado.Zon
 		}
 		d.requestQueuedDispatch(target)
 	}
-	x.pushedAt = now
+	x.pushedAt, x.pushedCenti, x.pushedPct = now, int(math.Round(tC*100)), pct
 	if changed {
 		log.Printf("zone %d owner: %.2f C (%s) demand %d%%", z.Number, tC, source, pct)
 	}
@@ -276,9 +323,14 @@ func (d *daemon) zoneOwnerView(e *tado.EmuState, inst *tado.Install, zone int) m
 	}
 	observers := []map[string]any{}
 	for _, o := range e.ZoneObservers(zone) {
+		var lostSince any
+		if o.Lost {
+			lostSince = o.LostSince.UTC().Format(time.RFC3339)
+		}
 		observers = append(observers, map[string]any{
 			"device": o.Device, "token": o.Token, "seq": o.Seq,
 			"notifiedAt": o.NotifiedAt.UTC().Format(time.RFC3339),
+			"lost":       o.Lost, "lostSince": lostSince,
 		})
 	}
 	out["observers"] = observers
@@ -288,12 +340,14 @@ func (d *daemon) zoneOwnerView(e *tado.EmuState, inst *tado.Install, zone int) m
 // storedZoneObserver is the JSON of one observe registration in meta
 // zone_observers. The measure last sent is not stored: the restored
 // registration notifies at the first step, as after a change of the measure.
+// LostMs is the lost mark, absent while the observer is not lost.
 type storedZoneObserver struct {
 	Zone       int    `json:"zone"`
 	Target     string `json:"target"` // wire EUI hex of the requester
 	Token      string `json:"token"`  // hex
 	Seq        uint32 `json:"seq"`
 	NotifiedMs int64  `json:"notifiedMs"`
+	LostMs     int64  `json:"lostMs,omitempty"`
 }
 
 // zoneObserverRows lists the observe registrations of every heating zone, in
@@ -309,9 +363,13 @@ func zoneObserverRows(e *tado.EmuState, inst *tado.Install) []storedZoneObserver
 	slices.Sort(zones)
 	for _, zone := range zones {
 		for _, o := range e.ZoneObservers(zone) {
-			out = append(out, storedZoneObserver{
+			row := storedZoneObserver{
 				Zone: zone, Target: o.Target, Token: o.Token, Seq: o.Seq, NotifiedMs: o.NotifiedAt.UnixMilli(),
-			})
+			}
+			if o.Lost {
+				row.LostMs = o.LostSince.UnixMilli()
+			}
+			out = append(out, row)
 		}
 	}
 	return out
@@ -354,7 +412,11 @@ func (d *daemon) restoreZoneObservers(e *tado.EmuState) error {
 			log.Printf("zone %d owner: stored observer %s tok=%s is not hex, dropped", s.Zone, s.Target, s.Token)
 			continue
 		}
-		if e.RestoreZoneObserver(s.Zone, requester, token, s.Seq, time.UnixMilli(s.NotifiedMs).UTC()) {
+		var lostAt time.Time
+		if s.LostMs != 0 {
+			lostAt = time.UnixMilli(s.LostMs).UTC()
+		}
+		if e.RestoreZoneObserver(s.Zone, requester, token, s.Seq, time.UnixMilli(s.NotifiedMs).UTC(), lostAt) {
 			log.Printf("zone %d owner: %s observes the measure tok=%s obs=%d, restored", s.Zone, tado.ShortFromWire(requester), s.Token, s.Seq)
 		}
 	}

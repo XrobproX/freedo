@@ -21,10 +21,11 @@ the routes. For the radio facts behind a rule, see [PROTOCOL.md](PROTOCOL.md).
 - `--health-public` makes `GET /api/health` readable without a token, for a container
   health check. The default is off.
 - `--ingress` makes the daemon accept the calls of the dashboard from the connection address
-  `172.30.32.2`, the Home Assistant ingress gateway, without a token. It covers 59 method and path
+  `172.30.32.2`, the Home Assistant ingress gateway, without a token. It covers 66 method and path
   pairs only. Only the add-on start script sets it, and it has no effect unless `SUPERVISOR_TOKEN` is
   set. With the flag, the gateway also reaches the two routes of the
-  [state export and import](#state-export-and-import) for a Home Assistant administrator. Every other
+  [state export and import](#state-export-and-import), the routes that change the radio bridge and the
+  [interface module route](#interface-module-id) for a Home Assistant administrator. Every other
   request needs the token. See [Access](OPERATION.md#access).
 - With no token, the daemon accepts a loopback address only and warns at start. An address
   that is not loopback stops the start. `--insecure-no-auth` removes this limit. With it,
@@ -55,7 +56,7 @@ curl -H "Authorization: Bearer $(cat freedo_api_token)" http://127.0.0.1:8080/ap
   A newer write to the same zone replaces a queued one that is not yet on air. The history
   shows the replaced message as `superseded`.
 - After a `5.xx` answer from a device, the daemon repeats the write with a new message id
-  and token.
+  and token. The zone measure push is the exception for `5.03`: that round ends with no repeat.
 - The daemon exits with code 1 when the live radio loop ends on an error. The service
   manager or the container restart policy then starts it again. The API keeps serving
   after a replay ends.
@@ -69,8 +70,8 @@ A delete that breaks a reference gets `409` and names the row that holds the ref
 
 Four routes carry a part of a wider route: `PUT /api/install/timezone`, `PUT /api/install/boiler`,
 `PUT /api/install/devices/{ref}/label` and `PUT /api/install/devices/{ref}/zone`. They follow the rules
-of the wider route and refuse every other field. `PUT /api/install/boiler` carries the options of the
-boiler and of its flow limit: `boiler_max_power_kw`, `boiler_min_power_kw`, `boiler_max_gas_m3h`,
+of the wider route, take `rev` like it, and refuse every other field. `PUT /api/install/boiler` carries
+the options of the boiler and of its flow limit: `boiler_max_power_kw`, `boiler_min_power_kw`, `boiler_max_gas_m3h`,
 `boiler_min_gas_m3h`, `fuel_unit`, `flow_limit_c`, `flow_default_curve`, `flow_auto_adapt`,
 `no_boiler`, `flow_curves`, `outdoor_max_age_sec`, `flow_hysteresis_c` and `flow_min_interval_sec`.
 A body with none of them is `400`. `POST /api/pair/devices/{ref}` is `POST /api/pair`
@@ -130,7 +131,7 @@ banner.
 |---|---|
 | `GET /api/health` | State of the daemon, the radio and the devices, with alerts. |
 | `GET /api/nodes`, `GET /api/nodes/{id}` | Devices with telemetry, battery, faults and settings. |
-| `GET /api/zones` | Zones with members, demand, target, window state and external temperature. |
+| `GET /api/zones` | Zones with members, demand, target, window state and external temperature. The device temperature and demand come from the zone owner: the elected device (see Installation model). A member value counts only while the owner has sent none for `offline_after_sec`. |
 | `GET /api/circuits` | Heating circuits as the engine sees them. |
 | `GET /api/boiler` | Boiler values, flow limit state, energy and gas estimate. |
 | `GET /api/home` | Home and away state, the scheduled setpoint of each zone and the active preset. |
@@ -151,6 +152,10 @@ banner.
 | `POST /api/zones/{n}/boost` | Start or stop the boost of a room. |
 | `POST /api/zones/{n}/offset` | Set the temperature correction. |
 | `POST /api/zones/{n}/window` | Open or close the window state from an outside source, or reset it. |
+| `GET /api/bridge/firmware` | The firmware of the radio bridge (`installed`), the one of `--bridge-firmware` (`available`), the serial `port` or `null`, whether an `update` is possible, whether the available build is `newer` by its version, whether the board on the port needs an `install` over USB, whether the browser can write the firmware to a board of its own (`web_flash`), whether freedo can change its own `link`, and the `state` of the last one: `idle`, `running` with `percent`, `done`, or `failed` with `error`. `restart_addon` is true when the options of the add-on name the Wi-Fi link already and only its restart failed. |
+| `POST /api/bridge/firmware` | Write the available firmware to the bridge, or install it on the board when `install` is true. It answers `202`, and the daemon restarts without the radio until the update ends. `409` without an image, without a live radio when `install` is false, when the bridge runs it already, or while an update, a move to Wi-Fi (`POST /api/bridge/link`) or an import of the state runs. `{"wifi": {"ssid", "password"}}` also moves a bridge on the serial port to that network and the add-on to its Wi-Fi link, and then the same firmware is no refusal. Through ingress for a Home Assistant administrator only. |
+| `GET /api/bridge/firmware/image` | The merged image of the bridge firmware, or `404`. Through ingress for a Home Assistant administrator only. |
+| `POST /api/bridge/link` | `{"address", "key"}`: move the add-on to the Wi-Fi link of this bridge. The daemon first opens the link, `502` when it fails, then stores both in the options of the add-on, removes `serial_port` from them and restarts it. `409` while an update, another move or an import of the state runs, and outside the add-on. Through ingress for a Home Assistant administrator only. |
 | `POST /api/zones/{n}/temperature`, `DELETE ...` | Give or remove an external room temperature. |
 | `GET`, `PUT`, `DELETE /api/zones/{n}/schedule` | Read, write or remove the weekly program of one mode of one preset. |
 | `GET`, `POST /api/presets` | List the program presets, create one. |
@@ -163,6 +168,19 @@ banner.
 | `GET /api/zones/{n}/pid-suggestion` | Suggested controller gains from the episodes. |
 | `PATCH /api/home` | Switch the whole home between home and away. |
 
+### Dashboard room order
+
+| Route | Purpose |
+|---|---|
+| `GET /api/room-order` | Read the saved order of dashboard heating-room tiles. |
+| `PUT /api/room-order` | Save the order of dashboard heating-room tiles. |
+
+`GET /api/room-order` returns `{"rooms": [8, 3]}`. `PUT /api/room-order` accepts the same shape and
+stores declared heating-zone numbers in the daemon's SQLite database. A missing `rooms` array, a
+non-positive number, a hot-water zone or a duplicate gets `400`; an undeclared zone gets `404`.
+Unlisted rooms follow the saved rooms in their normal order; deleted rooms are ignored. This setting
+does not change the installation or device state.
+
 ### Device commands
 
 | Route | Purpose |
@@ -173,17 +191,18 @@ banner.
 | `POST /api/nodes/{id}/boost` | Low-level boost. |
 | `POST /api/nodes/{id}/childlock` | Lock or unlock the controls of a valve. |
 | `GET`, `PUT /api/nodes/{id}/display` | Read or write the display settings of a valve. |
-| `POST /api/nodes/{id}/identify`, `.../beep` | Make a valve or the wall thermostat signal itself (`beep` is an alias). |
+| `POST /api/nodes/{id}/identify`, `.../beep` | Make a valve, wall thermostat or wireless temperature sensor signal itself (`beep` is an alias). |
 | `POST /api/nodes/{id}/calibrate` | Start the motor calibration of a valve. |
 | `POST /api/nodes/{id}/reboot` | Restart a device. The body is `{}` or `{"id": N}`. The device keeps its key and joins again. |
-| `POST /api/nodes/{id}/extui` | Write the external interface endpoints. |
+| `POST /api/nodes/{id}/extui` | Write the external interface endpoints. The daemon writes its own endpoints again after its next start. |
 | `POST /api/nodes/{id}/config` | Write chosen `d/config` tags. |
+| `POST /api/nodes/{id}/config/resend` | Have a device read its `d/config` and zone documents again, with no change. |
 | `DELETE /api/nodes/{id}/config/offlineScheduleEnabled` | Remove the per-device offline schedule value. |
 | `PUT /api/nodes/{id}/schedule` | Write the home program of the heating zone of a device, or the document of a device in no heating zone. |
 | `GET`, `POST`, `DELETE /api/nodes/{id}/fw` | Read the firmware state, start or cancel a transfer. |
 | `GET /api/nodes/{id}/currentlog` | Read the device log. |
-| `GET /api/nodes/{id}/dbg/mem?adr=&len=` | Read device memory (`refresh=1` forces a new read). The read stays inside flash `0-7ffff`, FICR and UICR `10000000-10001fff`, SRAM `20000000-2000ffff` or external flash `80000000-ffffffff`. |
-| `GET`, `POST /api/nodes/{id}/dbg/stats?f=` | Valve debug statistics, `f=10` for the state times or `f=11` for the radio counters. `POST` queues `POST d/dbg/m?f=N`. `GET` sends nothing: it answers `pending`, the code of the last answer, and the last 2.05 decoded under `stats` with its `received_at`. The code `2.05+more` marks an answer that announces more Block2 blocks: freedo does not follow it, because a new POST would run the function again. For `f=10`, `share` gives the awake, TX and RX time in percent between the last two 2.05 answers. It is absent when they are 36 h apart or more, or when their awake and sleep ticks disagree with the clock of the daemon by more than 10 s plus 10 %, as after a restart of the valve. For `f=11`, `delta` gives `interval_s` and the change of each counter between the last two 2.05 answers, without `023d` and `023e`. Most counters carry their low 16 bits and wrap at 65536, so a single value counts from an unknown start: only the change means something. A restart of the valve, or 65536 counts or more between two answers, gives a wrong change. The wall thermostat is refused. |
+| `GET /api/nodes/{id}/dbg/mem?adr=&len=` | Read device memory, 1 to 134 bytes: the response buffer of the device holds 134 and its handler does not check the length (`refresh=1` forces a new read). The read stays inside flash `0-7ffff`, FICR and UICR `10000000-10001fff`, SRAM `20000000-2000ffff` or external flash `80000000-ffffffff`. |
+| `GET`, `POST /api/nodes/{id}/dbg/stats?f=` | Valve debug statistics, `f=10` for the state times or `f=11` for the radio counters. `POST` queues `POST d/dbg/m?f=N`. The firmware of the valve clears 62 bytes after its response buffer on each of these calls, which can damage another CoAP exchange of the valve that is in flight: use it for diagnosis, not for polling. `GET` sends nothing: it answers `pending`, the code of the last answer, and the last 2.05 decoded under `stats` with its `received_at`. The code `2.05+more` marks an answer that announces more Block2 blocks: freedo does not follow it, because a new POST would run the function again. For `f=10`, `share` gives the awake, TX and RX time in percent between the last two 2.05 answers. It is absent when they are 36 h apart or more, or when their awake and sleep ticks disagree with the clock of the daemon by more than 10 s plus 10 %, as after a restart of the valve. For `f=11`, `delta` gives `interval_s` and the change of each counter between the last two 2.05 answers, without `023d` and `023e`. Most counters carry their low 16 bits and wrap at 65536, so a single value counts from an unknown start: only the change means something. A restart of the valve, or 65536 counts or more between two answers, gives a wrong change. The wall thermostat is refused. |
 | `GET /api/nodes/{id}/resource?path=&query=` | Read any resource of a device, except `d/dbg/m`. |
 
 ### Boiler, environment and pairing
@@ -218,11 +237,16 @@ See [Statistics](#statistics).
 | `PUT /api/install/network_key` | Write the network key (only while no device is declared). |
 | `PUT /api/install/timezone` | Write the time zone alone: `{"timezone": "Europe/Rome"}`, `null` to follow the host. |
 | `PUT /api/install/boiler` | Write the boiler and flow limit options alone: see [Installation writes](#installation-writes). |
+| `POST /api/install/import/preview` | Show what a [cloud import](#cloud-import) would write. |
+| `POST /api/install/import` | Write rooms, schedules and room settings of a tado cloud home. Through ingress for a Home Assistant administrator only, like the next two rows. |
+| `POST`, `GET`, `DELETE /api/install/import/login` | Start a login to the tado cloud, ask for its state, drop it. |
+| `POST /api/install/import/read` | Read the rooms of a home of that login. |
 | `GET`, `POST /api/install/devices` | List or declare devices. |
 | `GET`, `PATCH`, `DELETE /api/install/devices/{ref}` | Read, change or delete a device. |
 | `PUT /api/install/devices/{ref}/label` | Rename a device: write the label alone. |
 | `PUT /api/install/devices/{ref}/zone` | Write the zone the device answers to, alone: `{"zone": 3}`, `null` to remove it. |
 | `GET /api/install/devices/{ref}/removal` | Show what a removal changes. |
+| `GET`, `PUT /api/install/devices/{ref}/interface_module` | Read, set or clear the [interface module id](#interface-module-id) of a wall thermostat. |
 | `GET`, `POST /api/install/zones` | List or declare zones. |
 | `GET`, `PATCH`, `DELETE /api/install/zones/{number}` | Read, change or delete a zone. |
 | `PUT`, `POST /api/install/zones/{number}/members` | Replace the members, or add one. |
@@ -257,16 +281,25 @@ caller sends and stream live traffic. Leave them off in normal use.
 A device is a physical node. A zone is a room or the hot water service. A circuit joins
 one or more zones to a heat source. The three have separate identifiers.
 
-- A heating zone holds valves. It can hold a wall thermostat as the measuring device.
+- A heating zone holds valves. It can hold a wall thermostat as the measuring device, or a wireless temperature sensor (`kind: "sensor"`, serial prefix `SU`) as the demand reporter (zone owner).
 - The hot water zone holds the wall thermostat.
 - `measuring_device` selects the measurement the zone uses. `reporter` selects the member
   that publishes the aggregated demand. The loader rejects a missing or ambiguous reference.
+  A heating zone that a device owns and that declares no `reporter` elects one all the same:
+  the declared measuring device, else a wireless sensor member, else the wall thermostat member,
+  else the first member. The firmware needs one device with role bit 3
+  in each such zone. The elected device gets role bit 3 in its `015e` record, and the zone
+  document names it as owner. The `reporter` field of the API lists only a declared reporter.
+  `GET /api/zones` (`declared[].elected`, `declared[].electedSource`) and `GET /api/install/zones`
+  (`elected`, `elected_source`) name the elected device and tell whether it is `declared` or `default`.
+  Both are empty on a hot-water zone with no declared reporter and on a zone the coordinator owns.
 - A zone number can be sparse. A valve answers to one logical zone number. The `zone` field
   of the device states it. The circuit number does not depend on the zone number.
 - A circuit needs a heat source, and the heat source must be a wall thermostat. A heating
   zone should have a circuit. Without one, the zone configuration for its valves has no
   circuit tag `6060` and no heat source among the members, and the install check warns about
-  the zone. No device has run a zone configuration of this kind.
+  the zone unless `no_boiler` is on. Valves run this configuration on air: see
+  [Scope and limits](../README.md#scope-and-limits).
 - The order of the members matters: the zone configuration document has other bytes with
   another order.
 
@@ -309,7 +342,7 @@ allows it.
 | `offline_after_sec` | 3600 | Silence after which a device is `offline`. |
 | `flow_limit_c` | none | Flow limit of every circuit that no manual value, curve or adaptation sets, 30 to 75 C. It is also the manual maximum that the default curve reduces. While it is unset, such a circuit is served no limit: see [Flow limit](#flow-limit). A `null` clears it. |
 | `outdoor_max_age_sec` | 3600 | Age at which the outdoor temperature expires. |
-| `flow_hysteresis_c`, `flow_min_interval_sec` | 1, 1800 | Smallest change and shortest interval of the served flow limit. |
+| `flow_hysteresis_c`, `flow_min_interval_sec` | 2, 7200 | Smallest change and shortest interval between the curve steps of the served flow limit. A raise of the adaptation, the return to `flow_limit_c` after a stale outdoor reading and the first change after a start skip the interval. Each change moves the ETag of the thermostat config: the thermostat rereads all of it and answers `5.03` to zone measures for minutes. |
 | `flow_curves`, `flow_auto_adapt` | none, `false` | Weather curve per circuit, and the automatic adaptation. |
 | `no_boiler` | `false` | The plant has no boiler connection: no zone needs a circuit or a demand reporter, so the install checks do not warn about either. |
 | `flow_default_curve` | `false` | Built-in weather curve for every circuit without a curve of its own. It needs `flow_limit_c`: see [Flow limit](#flow-limit). |
@@ -330,6 +363,7 @@ allows it.
 | `device_overlay_end`, `device_overlay_end_sec` | `until_next` | End rule of a change made on a device: `manual`, `until_next` or `timer` with a duration. |
 | `offset_mode` | `config` | How the temperature correction reaches the zone: `config` or `dbg2`. |
 | `owner` | `device` | Who owns the zone: `device` (the elected demand reporter) or `coordinator`, which runs the zone controller on the external room temperature. Only a heating zone takes it. Unverified on air. |
+| `measure_push` | `minute` | Experimental. When the coordinator pushes the measure of a zone that it owns to the members: `minute` (every minute) or `change` (when the temperature moved by more than 0.10 C or the demand by more than 10 points since the last push, or the demand reached 0 or 100, and at least every 5 minutes). The dashboard does not show it. See [Zone measure pushes](OPERATION.md#zone-measure-pushes). |
 | `pid` | 1000, 500, 1500 | Controller gains `kp`, `ki`, `kd` of the valve, each 0 to 65535. `kp` and `ki` cannot both be 0. `null` restores the defaults. |
 | `away_temperature_c` | `null` | Temperature in away, 5 to 25 C with at most two decimals. `null` and 5 mean off in away. The hot water zone refuses it. An away program of the zone replaces the fixed temperature while the home is away. |
 | `radiator_w` | `null` | Total nominal radiator power of the room in watts, the sum of the data-sheet values, 100 to 20000. `null` clears it. Optional. A consumption advisor uses it to split the consumption between rooms. The hot water zone refuses it. |
@@ -342,15 +376,69 @@ integrator. A change of `away_temperature_c` during away rewrites that zone at o
 has no away program. A
 change at home writes nothing and applies from the next away.
 
+### Cloud import
+
+`POST /api/install/import` writes the rooms of a tado cloud home. The client sends a
+snapshot. The Home Assistant integration reads the cloud itself, and the daemon gets no login from it. The
+dashboard lets the daemon read the cloud: see [Cloud login](#cloud-login).
+`POST /api/install/import/preview` takes the same body and writes nothing.
+
+```json
+{"timezone": "Europe/Rome", "zones": [{
+  "id": 3, "name": "Lounge", "type": "HEATING",
+  "open_window": {"enabled": true, "duration_sec": 900},
+  "early_start": true,
+  "device_overlay_end": {"type": "TIMER", "duration_sec": 3600},
+  "away_temperature_c": 15.0,
+  "blocks": [
+    {"day_type": "MONDAY_TO_SUNDAY", "start": "00:00", "temperature_c": 18.0},
+    {"day_type": "MONDAY_TO_SUNDAY", "start": "22:00", "temperature_c": null}
+  ]}]}
+```
+
+- `type` is `HEATING` or `HOT_WATER`. `day_type` takes the names of the cloud: `MONDAY_TO_SUNDAY`,
+  `MONDAY_TO_FRIDAY` or one day. A `temperature_c` of `null` is an off block.
+- `device_overlay_end.type` is `MANUAL`, `TIMER` or `TADO_MODE`, which becomes `until_next`.
+- A room with a `number` updates the declared zone with that number, which must have the same kind. Without
+  a `number`, a room with the name and kind of a declared zone updates that zone, and the name ignores case.
+  The hot water always updates the hot water zone. Any other room becomes a new zone with the next free
+  number.
+- A setting that the snapshot leaves out keeps its value. A room without `blocks` keeps its program and
+  lists `schedule` in `skipped`. The blocks become the home program of the active preset.
+- The limits of the [zone options](#zone-options) and of the [weekly schedule](#weekly-schedule) apply.
+  One transaction writes everything, so one bad value refuses the whole snapshot with `400` and nothing is
+  written. The preview makes the same checks.
+- The answer lists for each room `number`, `create`, `settings`, `programs` and `skipped`.
+
+A new zone has no member. It keeps its program, and a device that joins the zone receives it.
+
+#### Cloud login
+
+The daemon contacts the tado cloud only for these calls. It only reads there.
+
+1. `POST /api/install/import/login` starts a device login and answers `201` with `url`, `code`,
+   `interval_sec` and `expires_sec`. The user opens `url` and confirms the login on the website of tado, so
+   freedo gets no password. A new login replaces the one before it.
+2. `GET /api/install/import/login` answers `state`: `none`, `pending`, `expired` or `ready`, and then the
+   `homes` with `id` and `name`. The daemon asks tado not more often than tado allows.
+3. `POST /api/install/import/read` with `{"home": 5}` answers the snapshot for the two import routes. It
+   holds no personal data and no serial number. tado counts about five requests for each room.
+
+The access token stays in memory. The daemon drops it after a read, also after one that failed, with `DELETE
+/api/install/import/login`, and after 10 minutes at the latest. The end of the login stops a read that runs.
+The daemon does not keep the refresh token. A failed read answers `502`, and the next try needs a new login.
+`409` means that no login is open.
+
 ## Zones
 
 ### Zone commands
 
 The daemon chooses the device to write. The commercial coordinator writes `z/s?id=N` only
 to the reporter of the zone, even when the reporter is the wall thermostat. The other
-members take the block from the echo of the reporter. A zone without a reporter and with
-one member writes that member. With more members, `setpoint`, `off`, `auto` and `boost`
-write every member. The answer then holds the members in `target`, separated by commas
+members take the block from the echo of the reporter. A heating zone that a device owns
+writes its elected device, declared or chosen by default. A zone with one member writes that
+member. A heating zone that the coordinator owns, with more members, has no elected device:
+`setpoint`, `off`, `auto` and `boost` write every member. The answer then holds the members in `target`, separated by commas
 (serial number, or EUI when a device has none), and the sum of their pending downlinks in
 `pending`. The hot water zone writes the wall thermostat.
 
@@ -392,7 +480,9 @@ replaces queued writes that repeat the old overlay.
 
 ### Zone target in `GET /api/zones`
 
-`declared[].writer` names the device that receives commands. `declared[].target` holds
+`declared[].writer` names the device that receives commands. `declared[].elected` and
+`declared[].electedSource` (`declared` or `default`) name the elected device of a heating zone
+that a device owns. `declared[].target` holds
 `targetC`, `source` (`program`, `overlay`, `boost`, `window` or `away`), `overlay`
 (`kind`, `rule`, `on`, `setpointC`, `endsAt`), `programC`, `programOff`, `hasProgram`,
 `boost`, `known` and `on`.
@@ -420,6 +510,12 @@ replaces queued writes that repeat the old overlay.
   `until_auto_change`. `endsAt` is the deadline the daemon keeps, `null` without one. The
   remaining time is `endsAt` minus now.
 - `GET /api/zones` reports the mode of each zone in `demand`.
+- The zone reports in `demand` and the circuit demand of `GET /api/circuits` arrive as delta
+  reports: the wall thermostat sends the heat percent `4160` of a zone again only when it moves
+  by 5 points. The daemon stores the last raw value of each demand tag once a minute and at
+  shutdown, and a restart within 10 minutes restores the values no report has set yet, with
+  their source and report time. A value that changed during the stop stays at its stored value
+  until the next change.
 
 ### Home and away
 
@@ -564,9 +660,9 @@ served `sched` documents derive from its home programs. A schedule write without
 `POST /api/zones/{n}/window` with `{"open": true}` or `{"open": false}` sets the window
 state from an outside source, for example a Home Assistant sensor.
 
-- The daemon writes `62e0` to the demand reporter when the zone state changes. The other
-  members take the block from the echo of the reporter. Without a reporter, or with an
-  offline one, the daemon writes every member. Each write carries the home state, the program
+- The daemon writes `62e0` to the elected device when the zone state changes. The other
+  members take the block from the echo of the elected device. Without one (a zone that the
+  coordinator owns), or with an offline one, the daemon writes every member. Each write carries the home state, the program
   `6200` and the active overlay.
 - A member that does not accept the write is retried every 30 seconds, 40 times. The daemon
   then lists it in `undelivered`. The list is not stored: after a restart the daemon retries
@@ -601,9 +697,10 @@ state from an outside source, for example a Home Assistant sensor.
   `"served": true` and `"reread"`.
 - `dbg2` writes the single record `0140` with `PUT d/dbg2/tlvs`. On the `2.04` of the valve
   the daemon puts it in the served `d/config` under the same ETag. A `4.xx` answer or a lost
-  write leaves the document unchanged. The valve does not home. No capture shows this on
-  air. No evidence shows the wall thermostat apply a `d/dbg2/tlvs` record, so its zone refuses
-  this mode.
+  write leaves the document unchanged. The firmware of the valve applies the record at once, and
+  a static trace finds no path from this write to the motor, to a restart or to a `d/config`
+  read. No capture shows this on air: the commercial system always writes `d/config`. The wall
+  thermostat has no motor and applies a served `0140` at once, so its zone refuses this mode.
 
 To correct a zone from a room thermometer, give the zone to the coordinator (see "Coordinator
 as zone owner"), or let a Home Assistant automation or Better Thermostat write the correction
@@ -641,15 +738,17 @@ With the daemon as owner:
   `0135`, and pushes it to every member as `PUT z/p?lid=N` on the zone plane once a minute,
   under the Max-Age of 1800 s the measure carries. The wall thermostat observes the measure of
   each owned zone and takes the demand from the observe notifications alone. The zone
-  document names `/z<N>` as the measuring endpoint (tag `6040`) of an owned zone, `N` in
-  decimal without leading zeros (`/z1`, `/z8`, `/z10`). A zone that a device owns keeps
+  document names `/z<NN>` as the measuring endpoint (tag `6040`) of an owned zone, `N` in
+  two decimal digits (`/z01`, `/z08`, `/z10`), so that no path starts with another: the
+  thermostat frees a registration whose path starts the new one. A zone that a device owns keeps
   `/z/p`. The thermostat keeps one outgoing observe subscription per peer, port and path.
   With one path for all owned zones, each registration would replace the one before, so one
   zone would keep its observer. With one path per zone the thermostat holds one registration
   per owned zone. The path field of the thermostat holds 4 characters with the slash, so `N`
   has at most 2 digits. Zone numbers stop at 31, so no extra check is needed. A GET of
-  `z<N>` with Observe 0 from a member or the heat source of zone `N` gets the measure of zone
-  `N` and registers the device under the token of the GET. From any other device, or for a
+  `z<NN>` with Observe 0 from a member or the heat source of zone `N` gets the measure of zone
+  `N` and registers the device under the token of the GET. The daemon also takes `z<N>` with
+  one digit, the path of a zone document of an earlier version. From any other device, or for a
   zone the daemon does not own, the daemon answers the bare `2.05` and registers nothing.
   A thermostat that still holds an older zone document reads `z/p` with no query. The daemon
   answers it with the measure of the owned zone the thermostat serves, the one with the highest
@@ -666,9 +765,13 @@ With the daemon as owner:
   and `offset_mode` together.
 - `declared[].owner` in `GET /api/zones` shows `mode`, and for an owned zone `tempC`, `source`
   (`external` or `device`), `demandPct`, `pushedAt` and `observers`: one entry per observe
-  registration, with `device`, `token` (hex), `seq` (the last Observe value sent) and
-  `notifiedAt`. The daemon stores the registrations, so after a restart the first step
-  notifies each observer under its token with the next `seq`.
+  registration, with `device`, `token` (hex), `seq` (the last Observe value sent),
+  `notifiedAt`, `lost` and `lostSince`. `lost` is true after the requester reset a notification
+  under that token, or registered another zone under it: it holds no subscription of this zone
+  for it, and the daemon sends it no notification. `lostSince` is the time of that event
+  (RFC 3339), `null` while `lost` is false. A new registration of the zone clears both. The daemon stores the registrations and the lost mark, so after a
+  restart the first step notifies each observer that is not lost under its token with the next
+  `seq`.
 - The daemon logs every zone-plane request a member addresses to it for an owned zone, with
   the method, the URI, whether it carries the observe option and the body of a measure. It logs
   one line per observe registration and one per notification.
@@ -811,12 +914,45 @@ at least one alarm. `/api/nodes` shows the same data as `LowBattery`, `Fault`, `
   code.
 - `commsWarnings` names the two flags for the radio link: `noNeighbour` (`0x02`, no IPv6
   neighbour) and `noConfigAnswer` (`0x80`, no answer to the `d/config` GET for 90 minutes, or
-  since start). They do not set `fault` and do not appear in `alerts`.
+  since start). They do not set `fault` and do not appear in `alerts`. A boiler problem
+  never appears here: see `DataStale` of `GET /api/boiler`.
+- `link` of each device counts the CSL downlink to it in the last hour, in memory only:
+  `{"windowSec": 3600, "tx": 42, "txAcked": 31, "weak": true}`. `tx` is the jobs that sent at
+  least one frame, one for each `csl tx` line (one for each frame of a fragmented datagram), and
+  `txAcked` the ones with a valid Enhanced ACK (`ack=true`). A job that sent no frame and a
+  broadcast do not count. `weak` is `true` from 20 transmissions with less than 80 % of them
+  acknowledged. It does not set `fault` and does not appear in `alerts`. The counts are in
+  buckets of one minute, so a transmission leaves them 59 to 60 minutes later. A restart
+  clears them, and so does a clock that steps back. The object is always there: a device with no transmission, and every device on a
+  radio that does not count (mock, replay), has `tx` 0 and `weak` `false`.
+- `alerts` lists the heat source thermostat with `boilerFault` while its last `hvac/codes`
+  report holds a fault entry, with or without an OEM code. That entry also carries
+  `faultCodes` (the OEM fault codes, empty for a fault without a code) and `diagnosticCode`
+  (the OEM diagnostic code, `null` when the report holds none). The codes are numbers of the
+  boiler maker: the freedo daemon gives them no meaning. The next report without a fault
+  entry clears the alert. `GET /api/boiler` shows the same values as `Fault`, `FaultCodes`
+  and `DiagnosticCode`. The thermostat reports a fault only when the boiler sets the fault
+  bit of its status. A boiler that shows an error without that bit raises no alert. The
+  daemon does not store the fault state: after a restart the alert is gone until the next
+  `hvac/codes` report. The thermostat repeats a report group about every 30 minutes (inferred,
+  see [Delta reports](PROTOCOL.md#delta-reports)), so the alert can come back that late.
+- `alerts` lists a device with `heatDemandLost` while it has an observer lost for 35 minutes
+  or more: the boiler does not follow that zone. The entry carries `zones`, the sorted numbers
+  of the zones. The time counts from the later of the lost mark and the start of the daemon.
+  A new registration of the zone clears the alert. See
+  [Lost zone observations](OPERATION.md#lost-zone-observations).
 - `low_battery_cell_mv` is the threshold per cell: 2200 mV for a valve (two cells) and
-  3300 mV for the wall thermostat (three cells). The level is the highest `0162` reading of
+  3300 mV for the wall thermostat or wireless temperature sensor (three cells). The level is the highest `0162` reading of
   the last three hours. `lowBattery` turns on below the threshold and off above the threshold
   plus 50 mV per cell. `BatteryPct` is linear per cell, 0 % at the threshold and 100 % at
   1500 mV.
+- A valve that reports state code 13 or 5 (`deviceWarnings` holds `lowVoltage`) also raises
+  `lowBattery`, whatever its `0162` level. The valve sets code 13 when its voltage under motor
+  load falls to 2149 mV. It makes one last move, then it refuses each move with code 7, and the
+  flag stays on. Old cells can read high at rest then: on one plant a valve read 2870 mV (84 %) at
+  rest and no longer moved. The flag clears when the valve reports a code other than 5, 7 and 13,
+  as after new batteries. Code 7 alone also covers a motor driver that is not ready, so it raises
+  no `lowBattery`. The daemon keeps the flag in memory only.
 - A device is `offline` after `offline_after_sec` without a frame.
 - `bridgePresent` turns true when the daemon hears a frame that only the commercial bridge
   sends: a data frame or a broadcast with its own coordinator source address, and, on a live
@@ -863,12 +999,22 @@ at least one alarm. `/api/nodes` shows the same data as `LowBattery`, `Fault`, `
   above `budgetMs`. See [Airtime budget](OPERATION.md#airtime-budget).
   The daemon stores the per-minute count of the firmware in its database, so that the count
   survives a restart of the bridge.
+- `downlink.measure` in `GET /api/health` counts how the zone measure pushes of the coordinator ended
+  without a confirmed answer. `ackedNoAnswer` is the number of rounds that a device acknowledged at
+  MAC level and did not answer in the follow window. The daemon does not repeat such a push: the
+  next round carries the new value. `busy` is the number of pushes that a device answered `5.03`: the
+  daemon ends that round for the node, with no retry and no new message id. A `busy` push also counts
+  in `downlink.dropped`, and an `ackedNoAnswer` round does not. `late` is the
+  number of answers that came after the round ended, under the message id of one of the last 8 pushes
+  to the node within 5 minutes. Each of them counts the push in `downlink.delivered` and, when the push counted as dropped, takes it out
+  of `downlink.dropped`, whether or not a newer push of the zone went out.
 - `downlink.kinds` in `GET /api/health` exists in live mode. It counts the traffic that the radio put
   on air since the daemon started, by kind of job: `measure` (zone measure push), `notify` (zone
   notification to an observer), `zone_relay`, `reply` (answer to a device request), `ra` (Router
   Advertisement burst), `echo` (link-maintenance echo), `fw` (firmware block), `fw_state`, `get`,
   `command` (setpoint, mode, hot water, child lock, open window, calibrate, reboot and the other
-  user writes), `rewrite`, `identify`, `config`, `auth`, `pair` and `other`. Each kind has
+  user writes), `rewrite`, `identify`, `config`, `auth`, `pair`, `extui` (the endpoint write that
+  the daemon queues after its `z/extui` read) and `other`. Each kind has
   `attempts`, the jobs that sent at least one frame (one for each frame of a fragmented
   datagram), and `airtimeMs`, an estimate of their time on air from the frame counts and sizes.
   The total of the firmware is `airtime.usedMs`. A kind appears after its first job.
@@ -931,7 +1077,7 @@ receives, while the daemon runs. See [Radio calibration](OPERATION.md#radio-cali
 - `POST /api/nodes/{id}/childlock` is for valves only. Another device kind gets `400`,
   because the wall thermostat has no `d/lock`. `ChildLock` in `/api/nodes` is `false` until
   the valve confirms a write, and `null` on a device that is not a valve.
-- `POST /api/nodes/{id}/identify` makes a valve or the wall thermostat signal itself. The
+- `POST /api/nodes/{id}/identify` makes a valve, the wall thermostat or a wireless temperature sensor signal itself. The
   thermostat shows "Hi!" on its display. It needs a device that belongs to a zone.
 - `POST /api/nodes/{id}/calibrate` starts the motor calibration of a valve. The daemon sends
   `PUT d/calibrate` and waits for the `2.xx` answer. A `2.xx` does not guarantee the stroke,
@@ -948,13 +1094,14 @@ receives, while the daemon runs. See [Radio calibration](OPERATION.md#radio-cali
 and `notification` (tag `0158`, the notice of a remote change). `PUT` with
 `{"orientation": "vertical"}`, `{"notification": false}` or both changes them. A missing
 field stays as it is. The defaults are the captured values: horizontal, notice on
-(`0158=0200`).
+(`0158=0200`). The notice is the "dazzle mode" of the tado app.
 
 - The daemon writes the whole `d/config` under a new ETag `015a`. The valve answers `2.04`,
   rereads `d/config` and `z/N/config`, and homes its motor (a full stroke), as with the
   commercial bridge.
 - With `"via": "dbg2"` the daemon writes only the changed records `0149` and `0158` in one
-  `PUT d/dbg2/tlvs`. The valve does not reread and does not home. On the `2.04` the served
+  `PUT d/dbg2/tlvs`. The valve does not reread, and its firmware shows no path from this write
+  to a motor homing. On the `2.04` the served
   document takes the new values under the ETag the valve knows. `"via": "config"` or no
   `via` selects the full write.
 - `notification` changes only bits 9 and 10 of `0158`. A change that leaves the document
@@ -965,8 +1112,18 @@ field stays as it is. The defaults are the captured values: horizontal, notice o
 
 `POST /api/nodes/{id}/config` writes chosen tags of `d/config`: `tempUnitF`, `calibOffset`,
 `traceEnable`, `lcdVariant`, `stateBits`, `etagHex`, `homeId`, `nodeTable`, `utcOffsetMin`
-and `offlineScheduleEnabled`. A body with `reportIvlSec` gets `400`: the daemon never writes
-tag `015d`.
+and `offlineScheduleEnabled`. A body with `reportIvlSec` gets `400`: this route never writes
+tag `015d`. The [interface module route](#interface-module-id) does. A write that leaves the
+document of a valve as it is queues nothing, and the answer carries `"queued": false` and
+`"unchanged": true`: each write makes a valve home its motor.
+
+`POST /api/nodes/{id}/config/resend` has a device read its `d/config` and its zone document
+again with no change, as the daemon does after a change of the zone owner. A valve gets its own
+document written again and homes its motor. The wall thermostat and the wireless sensor get the
+re-read trigger, and the answer carries `"served": true` and `"reread"`. Use it when a device
+seems to run an old zone document: its next read of `h/<home>/z/<n>/config` gets `2.05` with
+the current document, or `2.03` when it holds that document already. The body is `{}` or
+`{"id": N}`.
 
 `offlineScheduleEnabled` sets the value for one valve. It outranks `offline_schedule`.
 `DELETE /api/nodes/{id}/config/offlineScheduleEnabled` removes it. The wall thermostat
@@ -980,14 +1137,89 @@ freedo never invents it. The daemon learns the id from the `hvac/codes` report o
 thermostat or from a `d/config` document of the thermostat, and stores it.
 
 - The daemon refuses 0, 112, `0x7fff` and every id that no known firmware family has. It
-  learns the ids 202 and 1, 5, 6, 7, 9 with a warning, when another family reported before.
+  learns the ids 202 (stub) and 200 from a first report with a warning: they start no boiler bus. The families are `opentherm`,
+  `ebus_a`, `ebus_b`, `ebus_c`, `km`, `ht_bus`, `ems`, `bsb`, `scom` and `analog`, and
+  [PROTOCOL.md](PROTOCOL.md#dconfig-write) lists the ids of each. The ids 1, 5, 6, 7 and 9 are
+  `relay`: they start the relay module and no bus driver. The ids 0 and 200 are `none`: they
+  start no bus driver. 0 is the hardware default of the thermostat, and 200 leaves the relay in
+  its heat demand state.
+- A report teaches the daemon an id only while it holds none. A report of another id leaves the
+  held id as it is, logs `interface-module-warning`, lists it in `interfaceModuleIssues` and
+  queues the `d/config` re-read trigger again: the thermostat has not applied the document yet.
+  It queues the trigger at most once in 10 minutes for each thermostat. A restore that changes
+  the served id logs the same warning with both ids and queues the trigger at once.
 - At start the daemon drops a refused id from the database and continues. The thermostat has
   no id until it reports again.
 - `/api/health` lists refused and dropped ids and warnings in `interfaceModuleIssues`, and
   the thermostats without an id in `interfaceModuleUnknown`.
-- Until the id is known, the `d/config` GET of the thermostat gets `2.05` with the
-  installation document without `015d`, and the daemon does not keep that document.
+- Until the id is known, the daemon holds no document for the thermostat. Its `d/config` GET
+  gets `2.03` with the ETag it sent and no body, because a `2.05` without `015d` would erase
+  the id that the thermostat holds. A GET with no ETag gets `2.05` with the installation
+  document without `015d`.
 - `GET /api/boiler` reports the bus family in `BusType` and the id in `InterfaceModule`.
+- A wall thermostat that stays in `interfaceModuleUnknown` and sends no `hvac/mon` boiler report
+  for 10 minutes since the daemon first saw it raises the alert `setInterfaceModule` in the
+  `alerts` of `/api/health`. The key names the route that clears it. The thermostat must have
+  sent a frame within `offline_after_sec`: a silent thermostat raises `offline` alone, and the
+  10 minutes start again when it is heard again. A thermostat that sent an `hvac/mon` report
+  once never raises the alert. With `no_boiler` on, no thermostat raises it: it drives no
+  boiler, so it needs no id.
+
+`GET /api/install/devices/{ref}/interface_module` answers
+`{"module", "family", "source", "cleared", "known"}` for a wall thermostat. `module` and `source`
+are `null` while the thermostat has no id, and `family` is then `unknown`. After a clear,
+`cleared` is `true`, `module` is `null`, `family` is `none` and `source` is `operator`. `source` names where the id came
+from: `operator`, `hvac/codes`, `d/config`, `cached d/config`, a `response` code, or `stored`
+for an id restored from the database. `known` lists, by id, the `{"module", "family"}` pairs that
+the PUT accepts, with the families above. It leaves out 0, 200 and the stub image 202. A valve, a bridge or an unknown `ref`
+gets `400` or `404`.
+
+`PUT /api/install/devices/{ref}/interface_module` with `{"module": 80}` sets the id of a wall
+thermostat that lost it, for example after a factory reset. A thermostat that holds an id, from
+any source, takes a new one only when the body names the held id: `{"module": 71, "current": 80}`.
+Without `current`, or with another value, the answer is `409` with the held id and its source, and
+nothing changes. A thermostat with no id takes no `current`, or `null`: any number gets `409`. A wrong id stops the boiler
+interface, so the route needs the API token, or, under the Home Assistant add-on, an
+administrator (see [SECURITY.md](../SECURITY.md#interface-module-id-home-assistant-administrators-only)).
+It answers `{"module", "family", "source", "cleared"}` with `source` `operator`, also when the
+body names the held id.
+
+- The route accepts an id that passes the same check as a learned id. It answers `400` with the
+  reason for 0, 112, `0x7fff`, an id that no thermostat image answers, a value outside 0 to 65535,
+  a missing field and any other field. It refuses 202 (the stub image) and 200, because
+  they start no boiler bus. A report of either is still learned, with a warning. `current` outside 0 to 65535 is
+  `400`.
+- The daemon stores the id like a learned one, so it survives a restart, and serves the thermostat
+  a `d/config` document with the id under a new ETag. After a restart the id has the source
+  `stored`.
+
+`PUT /api/install/devices/{ref}/interface_module` with `{"module": null, "current": 1}` clears the
+id of a wall thermostat on a plant with `no_boiler` on, for example an id set by mistake. The body
+must name `module`: a body without it is `400`. `current` works as above.
+
+- The daemon serves the thermostat a `d/config` document without `015d` under a new ETag, with
+  the re-read trigger. Its `2.05` wipes the store of the thermostat, so the thermostat holds no
+  id and drives no boiler interface and no relay. The relay keeps its last state: clear the id
+  while the room does not call for heat.
+- A clear without `no_boiler` is `400`. A thermostat in no zone is `400` too: the firmware would
+  write the id 0 back, which starts the relay (see
+  [PROTOCOL.md](PROTOCOL.md#dconfig-write)).
+- While the id is cleared, a report of an id is not learned: the daemon logs
+  `interface-module-warning` and queues the re-read trigger again. The clear survives a
+  restart. A `PUT` with an id and no `current` ends it.
+- The answer is `{"module": null, "family": "none", "source": "operator", "cleared": true}`.
+- A report of another id never replaces the held id, an operator id included. The PUT with
+  `current` is the only way to change it. The thermostat reads the new document, reflashes
+  its interface module and needs no reboot. A change of family stops the boiler interface
+  until the reflash ends.
+- The route resolves the `ref` when the engine runs it, so a device deleted in between gets
+  `404`.
+
+Known ids by boiler, as reported to the project. Check the id against your own boiler first:
+
+| Boiler | Id | Family |
+|---|---|---|
+| Vaillant ecoTEC plus on eBUS (previously calorMATIC 470) | 80 | `ebus_a` |
 
 ### Firmware state and transfer
 
@@ -1075,13 +1307,22 @@ session again. Each application closes and opens the session.
   `{"tempC": n}` gives the outdoor temperature. A reading older than `outdoor_max_age_sec`
   returns the circuit to `flow_limit_c` (48 C while that option is unset).
 - The served limit changes when the computed value, before rounding to whole degrees, is at least
-  `flow_hysteresis_c` from the served one, and at most once per `flow_min_interval_sec`. This keeps a
-  reading near a rounding boundary from moving the limit back and forth. The interval also starts at
-  daemon start.
+  `flow_hysteresis_c` from the served one (default 2 C), and at most once per `flow_min_interval_sec`
+  (default 2 h). This keeps a reading near a rounding boundary from moving the limit back and forth.
+  The interval spaces the steps of a curve. Three changes do not wait for it: the raise of the
+  adaptation when a room stays cold, the return to `flow_limit_c` when the outdoor reading went
+  stale (another change while it is stale waits), and the first change after the daemon starts. The
+  hysteresis still applies to them. After a start, a circuit with a curve keeps its served limit until
+  the first outdoor push arrives or `outdoor_max_age_sec` passes. Only then the fallback applies. Each change
+  moves the ETag of the thermostat config, so the thermostat rereads the whole config and answers
+  `5.03` to zone measures for 2 to 9 minutes. It also registers each zone again, one after the
+  other in about 30 s, and reports the zones that it did not register yet in fallback 3 (frost)
+  for 15 to 35 s.
 - A circuit with an active curve of its own refuses `POST /api/boiler/flow` with `409`. An `id` that the
   installation does not declare gets `400`.
-- `GET /api/boiler` shows under `flowLimit` the outdoor temperature and its age, `defaultC`
-  (`null` while `flow_limit_c` is unset) and, for each circuit, the computed and the served
+- `GET /api/boiler` shows under `flowLimit` the outdoor temperature, its age, the 24 hour mean that
+  the default curve follows (`meanC`: `null` without a sample, unused while the reading is stale),
+  `defaultC` (`null` while `flow_limit_c` is unset) and, for each circuit, the computed and the served
   limit, the lowest and the highest limit it accepts (`minC`, `maxC`), the time of the last
   change and whether the thermostat read it. `servedC` is `null` while the circuit is served
   no limit.
@@ -1094,6 +1335,11 @@ algorithm of the tado cloud, which is not public.
 - The curve is relative. The limit is `flow_limit_c` minus a reduction. The reduction is
   `3.2 + 0.33 x outdoor` (outdoor temperature in C), rounded to whole degrees and clamped to 0 to
   8 C. The limit never goes above `flow_limit_c` and never below 30 C.
+- The outdoor temperature of the curve is the mean of the last 24 hours: one sample every 5 minutes
+  while the current reading is fresh. The fit is on monthly means. On the current reading, a daily
+  swing of 10 C moves the limit twice a day, and each change makes the wall thermostat register its
+  zones again. The daemon stores the samples, so a restart keeps the mean. A missing or stale current
+  reading returns the circuit to `flow_limit_c`.
 - The line is the least-squares fit through seven monthly means, from 3 to 21 C outdoors. A monthly
   mean hides the daily swing, so the true curve can be steeper than the line. Below 3 C the line is
   an extrapolation. It gives a reduction of 0 from about -9.7 C down, so a cold day gets
@@ -1216,6 +1462,27 @@ the fault state:
   the boiler maker. Code 0 is a valid maker code.
 - `DiagnosticCode` is the OEM diagnostic code (OpenTherm id 115) of the report, `null` when the
   report holds none. A diagnostic code is no fault, also when it is 0.
+- `DataStale` is `true` while a circuit demands heat (`4080` above 0 on `c/<id>/act`) and no
+  `hvac/mon` report changed a value for more than 70 minutes. A silent boiler and a boiler that
+  repeats frozen values read the same. With no demand it is `false`: an idle plant sends no
+  report for hours. It is also `false` with `no_boiler` on, with no heat source, with the heat
+  source thermostat offline, and for a thermostat that sent no `hvac/mon` report and has no
+  interface module id (the alert `setInterfaceModule` covers it). It is a flag of the boiler, not
+  a radio link flag: it does not appear in `commsWarnings` and it raises no alert. Neither clock
+  survives a restart. After a restart within 10 minutes that restores a circuit demand above 0,
+  the demand clock starts at the start. Otherwise it starts with the first `c/<id>/act` report
+  that carries a demand above 0. The thermostat sends that report on a change, so after a longer
+  stop a demand that holds across the restart arms the rule only at the next change. The daemon
+  then misses a frozen boiler (no false alarm). See [Boiler data not updated](OPERATION.md#boiler-data-not-updated).
+- `ReportAt` is the time of the last `hvac/mon` report, with a new value or not, as an RFC 3339
+  time in UTC to the second. It is `null` before the first report. The daemon stores it with the
+  boiler values: a start that restores those values restores the time of their report too.
+- `CircuitDemandAt` is the time of the last report that carried the circuit demand (`4080`), in
+  the same form. It is `null` before the first one, and after a restart: the daemon does not store
+  the demand. Both times also come from the frames that a dry-run daemon hears. With two heat
+  sources, `GET /api/boiler` gives each time from the node that gives the value: `ReportAt` from
+  the node in `SourceShort`, `CircuitDemandAt` from the node of `CircuitDemandPct`. `Boiler` of
+  a circuit gives the times of its own heat source.
 
 A value that the boiler declares unsupported (tag `0481`) is `null` and listed in `Unsupported`.
 
@@ -1443,6 +1710,7 @@ database:
 | The body is at most 64 MiB. | `413` |
 | The file is a SQLite database with the freedo schema. | `400` |
 | The schema version is not newer than this daemon reads. | `409`: update the daemon first |
+| No update of the bridge, no move to Wi-Fi and no other import runs. | `409` |
 | `PRAGMA integrity_check` finds no damage. | `400` |
 | The installation loads and validates, as at a start. | `400` |
 

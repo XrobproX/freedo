@@ -46,6 +46,21 @@ The contract with the host driver:
   with the same 2 bytes. Another length answers `E1`, an enable byte above 1 answers
   `E3`. It is off with -80 dBm after boot and after RESET. The command is allowed while
   the flag is false: the host sends it before CONFIGURED. See Listen before talk in Design.
+- `12` BADFRAMES takes 1 byte, the level: 0 off, 1 the record of type `02`, 2 the record of type
+  `03`. It answers `00` with the same byte. Another length answers `E1`, a byte above 2 answers
+  `E3`. It is off after boot and after RESET. The command is allowed while the flag is false: the
+  host sends it before CONFIGURED. A bridge without the command answers `E0`, and the host runs
+  without the records. A bridge from before level 2 answers `E3` to the byte 2, and the host asks
+  again with 1. See Bad-CRC frame records in Design.
+- `13` WIFI with an empty payload answers `00` with 17 bytes: settings stored (0 or 1), connected (0
+  or 1), the IPv4 address, the signal in dBm (int8), `esp_reset_reason`, the count of returns to
+  the network, the uptime in seconds (uint32) and the lowest free memory in bytes (uint32). A payload `01 ssidLen ssid passLen password key:32` stores the network
+  and the key of the link, and `01` alone clears them. The bridge takes settings over USB only. See
+  Wi-Fi link.
+- `14` FLASH writes a new application image: `01 size:4 sha256:32` starts, `02 offset:4 bytes` writes
+  the next block, `03` checks the image and restarts on it. Numbers are big endian. Each one answers
+  `00` with the number of bytes written (uint32), or `E3`. A repeated block is written once. See
+  Update over the link.
 - Status bytes `00`, `10` to `1D` and `E0` to `E4`. `1B` BUSY, `1C` UNCONFIGURED and `1D`
   AIRTIME are new in v2.11, see Listen before talk, Configured flag and Airtime in Design. `1D`
   comes only when the host set a budget.
@@ -146,6 +161,13 @@ FIFO anyway and finds an overflow, which raises no interrupt. The FIFO overflows
 about 11 ms after the frame starts, so one lost GDO2 edge costs latency and not
 the frame.
 
+**Quiet SPI lines.** The SPI clock of the ESP32 disturbs the receiver, and a frame
+above the FIFO threshold needs a read while it arrives. Two measures keep a weak
+frame intact through that read. SCK, MOSI and CS run at the weakest drive strength,
+set after `SPI.begin`. The RX FIFO read sends its data bytes in one transfer, with
+no gap after each byte. The measurement is in
+[Weak frames and the RX FIFO read](../../docs/PROTOCOL.md#weak-frames-and-the-rx-fifo-read).
+
 **Idle receive.** Between transactions the chip stays in RX, because MCSM1 has
 TXOFF_MODE=RX and RXOFF_MODE=RX. `CMD_RECV` and `CMD_AUTOACK` also end in RX,
 with a frame that already started left in the FIFO. The idle drain removes those
@@ -194,6 +216,37 @@ BADACK: a frame with a bad CRC, or a frame with the Enhanced ACK frame control
 counts in the follow `dropped` byte and goes to no inbound record: its payload
 fails the MIC on the host.
 
+**Bad-CRC frame records.** With `CMD_BADFRAMES` on, the bridge keeps a record of each frame
+with a bad PHY CRC that a queued job received in its ACK window and in its follow window, at
+most 4 per window and job. The follow `dropped` byte still counts every bad frame of the follow
+window. The record holds the
+window, the length byte as received, the first bytes after it, RSSI, LQI (without the CRC
+bit) and FREQEST. The firmware keeps the first 23 bytes after the length byte, or the whole frame
+when it is shorter. 23 bytes hold any 802.15.4 header: the frame control (2), the sequence number
+(1), 2 PAN IDs (2 each) and 2 extended addresses (8 each). The firmware copies them from the
+bytes that the receive path holds, and it does not read the frame control, so a header that a bit
+error damaged costs the same. A poll sends the records of a job one by one, before the
+completion of that job. The level that the host set with `CMD_BADFRAMES` picks the record. At
+level 1 a poll reply that starts with the type byte `02` is a record with 3 bytes of the frame:
+
+```
+02 idHi idLo window len b0 b1 b2 rssi lqi freqest
+```
+
+At level 2 the type byte is `03` and the record carries `n` bytes of the frame, with `n` from 0 to 23:
+
+```
+03 idHi idLo window len n b0 .. b(n-1) rssi lqi freqest
+```
+
+`window` is 0 for the ACK window and 1 for the follow window. The type byte `00` is a
+completion and `01` an inbound frame, as before. A host that does not send `CMD_BADFRAMES`
+never gets the type `02` or `03`, so a host from before this command reads the poll as it did.
+A host at level 1 never gets the type `03`, so a host from before level 2 reads the poll as it
+did. A record is only for a queued job: `CMD_CSLTX` keeps its reply layout and sends none. The
+records of a completion that is parked in the ring wait for the poll. A RESET clears them and sets
+the level to 0.
+
 **Outcome before watchdog.** The machine looks at the outcome of a transaction
 before it looks at the transaction guard, so an OK outcome that waits for a free
 completion slot is not reported as TXFAIL. The guard comes from the parameters of
@@ -233,8 +286,8 @@ A clear channel is followed by the first frame, sent with STX from RX. MCSM1
 CCA_MODE=3 (RSSI below the chip threshold and no packet in reception) is a second
 gate. When the chip does not leave RX, or a frame sits in the RX FIFO, the bridge
 sends nothing and the job ends with `1B` at once. The carrier sense point of the chip
-comes from the AGC registers: about -90 dBm by estimate, not measured at 50 kBaud.
-So this gate can be stricter than the threshold of the host.
+comes from the AGC registers (AGCCTRL2 0x47, AGCCTRL1 0x49): about -88 dBm by estimate,
+not measured at 50 kBaud. So this gate can be stricter than the threshold of the host.
 
 An anchored train starts at the same instant as without the listen. The listen
 starts 500 us before the start instant (`LBT_LEAD_US`: 250 us for the RSSI, 160 us
@@ -259,13 +312,22 @@ the start of that frame and not to the start of the Data frame. The gap is a con
 and is not tuned on air.
 
 **Anchor table.** An anchor has no age limit: 4 missed Enhanced ACKs in a row
-drop it, as in the commercial bridge. Eviction picks the least recently
+drop it, as in the commercial bridge. An ACK window of an anchored train that ends with a
+bad-CRC frame of length byte 29, the length of an Enhanced ACK, is not a miss: the device was
+awake at the predicted sample, and the job still ends with BADACK. A train with no anchor timing
+covers a whole period, so the miss counts. Eviction picks the least recently
 refreshed entry. The samples follow the nominal period of 1 s. The
 guard starts at 40 ms on each side of the sample and grows by 30 ppm of the
 time since the last refresh, up to half a period: past that the train covers
 every instant, as the bootstrap train does. The short train spans about 79 ms
 after a fresh refresh. A job targets the first sample that leaves the whole
 guard before it. A closer sample waits one more CSL period.
+
+A job also passes over a sample at which a periodic broadcast of another device is due, at most two
+samples in a row. A device that lost its coordinator sends a Router Solicitation every 3 s, and it
+covers the Data frame of every third sample at the same phase. The bridge learns the period from the
+frames that it receives, for up to 16 senders, and trusts it after three frames in step. It forgets a
+sender after 20 periods with no frame.
 
 The bridge measures no drift. The commercial bridge divides the error of two
 samples at least 60 periods apart by the number of periods, with samples
@@ -374,6 +436,13 @@ driver asks for the PING banner at 230400 and then at 921600, and keeps the rate
 answers, so a bridge with old firmware keeps working. The daemon logs the banner and
 the rate at start, and warns when the rate is 921600.
 
+A firmware that answers at neither rate gets a hard reset, as in esptool: the host releases
+DTR, asserts RTS for 100 ms and asks again. On the auto-reset circuit of the DevKit, RTS alone
+pulls EN low and a released DTR keeps IO0 high, so the ESP32 boots its application and not
+the ROM loader. The open itself does not always reset the ESP32: the kernel raises DTR and
+RTS in one request. The daemon adds `after a hard reset through RTS` to the banner line. The
+reset does not reach the USB adapter: an adapter that hangs needs a replug.
+
 The reason is a loss of bytes. A CH340 adapter on a USB 2.0 full-speed bus, shared with
 another full-speed device, lost bytes of replies of about 80 to 120 bytes at 921600
 baud. The board has no flow control line, and the CH340 datasheet advises flow control
@@ -458,6 +527,35 @@ esptool --chip esp32 --port /dev/ttyUSB0 write-flash 0x0 \
 Use the application image only at offset `0x10000` of a board that already has the
 bootloader and the partition table of the same core.
 
+A bridge that took an [update over the link](#update-over-the-link) can run from its second
+application partition, and an image at `0x10000` then does not start. Write the merged image, or
+write `boot_app0.bin` of the core at `0xE000` too. The merged image erases the Wi-Fi settings.
+
+### Install from the dashboard
+
+freedo can write the first firmware itself when the board is on USB at the host of the daemon. Set the
+serial port, then open Settings in the dashboard and select "Install firmware". This needs the merged
+image in `--bridge-firmware`, which the add-on brings. `freedo-dev install -p <port> <merged image>`
+does the same. It uses the ROM loader of the ESP32, so the software on the board does not matter, and it
+does not touch the Wi-Fi settings at `0x9000`.
+
+"Set up a board at this computer" in the same place does it from the browser, for a board that is not at
+the host of the daemon. Both ways offer USB or Wi-Fi: it is one firmware, and Wi-Fi is a setting of it.
+
+### Update over the link
+
+`freedo-dev flash -p <port> <application image>` writes a firmware over USB or Wi-Fi, and the page
+Settings of the dashboard does it with the image that `--bridge-firmware` names. The first firmware
+with this command needs an installation over USB.
+
+The image goes to the application partition that does not run, so a broken transfer changes
+nothing. The bridge checks the SHA-256 and the chip type and restarts. The new image is on trial: a
+host has to load the radio configuration within 3 minutes. Otherwise, and after a reset before
+that, the bridge runs the previous image again. This needs the bootloader of core 3.x.
+
+Who holds the key of the Wi-Fi link can write any firmware, and a firmware can read the Wi-Fi
+password.
+
 ### Check the bridge
 
 Check the bridge after the flash:
@@ -468,7 +566,78 @@ freedo-dev config -p /dev/ttyUSB0
 ```
 
 `freedo-dev ping` prints `CC1101BRIDGE v2.11 (<build>)`. `freedo-dev config` prints
-VERSION `0x04` or `0x14` for a live CC1101.
+VERSION `0x04` or `0x14` for a live CC1101 and `0x12` for an SX1276.
+
+## SX1276 boards
+
+The same image runs on a LILYGO LoRa32 with an SX1276 (868 MHz). At start the firmware looks for a
+CC1101 on the wiring below, three times, and then for an SX1276 on the pins of that board. It takes
+the board for an SX1276 only when the version reads right twice and a register keeps a value that the
+reset then clears. A CC1101 bridge runs the same radio code as before.
+
+`sx1276.h` answers the CC1101 SPI protocol: the host writes its CC1101 register set, and the
+backend derives the SX1276 settings from it. What differs:
+
+- The SX1276 has no clear channel assessment in hardware. The backend checks the RSSI and the sync
+  word before an STX from RX.
+- FREQEST is the AFC value of the preamble. FSCTRL0 counts from `0x34`, the value an uncalibrated
+  host starts from, because the crystal of these boards is close to nominal. A calibration that was
+  stored with another board does not fit: measure again after a change of the board, see
+  [Radio calibration](../../docs/OPERATION.md#radio-calibration).
+- LQI is always 0. The SX1276 has none.
+- The receiver starts right after the Data frame of a CSL job, and the Enhanced ACK follows within
+  0.5 ms. Its preamble lasts 0.64 ms, and the AGC, the preamble detector and the AFC need most of it. With
+  them on, 92 of 101 Enhanced ACKs of one valve at -48 dBm came in. At a fixed maximum gain, with no
+  AFC and no preamble detector, 98 of 98 did. The bridge receives the Enhanced ACK in this way from a peer
+  whose last one was at most -40 dBm. After a miss, the next job has the AGC on again.
+
+Status: tested on one board. The receive path ran against a live plant, with frames of up to 114
+bytes and the automatic calibration. Below about -90 dBm many frames have a bad CRC. The transmit
+path paired one valve (firmware 215.1) and wrote a zone setpoint to it. The output power is not
+measured.
+
+## Wi-Fi link
+
+The bridge also serves the host over Wi-Fi, on TCP port 6638. It is off until the host stores a
+network over USB:
+
+```
+freedo-dev wifi -p /dev/ttyUSB0 --ssid <network>
+```
+
+The command prints a new key and the address. Give the key to the host in `FREEDO_BRIDGE_KEY` and
+use `tcp://<address>` as the port. The link is encrypted and authenticated with that key
+(AES-256-GCM, see `link_tcp.h`), because the serial protocol carries the network key of the plant
+when a pair window opens. The settings are in the flash of the ESP32 in clear text.
+
+### Setup page
+
+The bridge can also take the network from a phone. Its access point is off until you ask for it:
+run `freedo-dev wifi -p /dev/ttyUSB0 --setup`, or hold the BOOT button (GPIO0) of the running bridge
+for 3 to 10 seconds and release it. The button does nothing while a USB host uses the bridge, and
+BOOT held during a reset starts the ROM loader instead.
+
+Join `freedo-bridge-xxxx` with the password `freedo-setup` and open `http://192.168.4.1`. The page
+stores the network and shows the new key once. The access point then moves to the channel of the
+network, and a phone can lose it before the page shows the address. The router lists the bridge as
+`freedo-bridge`. The password is public, so do the setup with nobody else in range, or over USB.
+
+On a bridge that has a key, the password is the first 16 digits of that key, and the key stays the
+same. The access point closes after 10 minutes, or 2 minutes after the bridge is on the network. A
+power cycle closes it too.
+
+### Operation
+
+One host at a time uses the bridge. A request over USB ends a Wi-Fi session. The timed operations
+run on the bridge, so the delay of the network does not move them. `freedo-dev wifi --clear` turns
+the link off. A flash of the merged image erases the settings, and the application image at `0x10000`
+keeps them.
+
+Status: tested with one board on one home network, over an SX1276 radio. A PING took 5 to 7 ms
+(median) and at most 130 ms, against 3 ms over USB. Wi-Fi traffic costs weak frames on that board:
+below -80 dBm about a quarter of the frames had a bad CRC, against 4 % with Wi-Fi idle, and a lower
+Wi-Fi transmit power changed nothing. Strong frames showed no difference. Put the bridge near the
+devices, or use USB when a device is hard to hear.
 
 ## Wiring
 

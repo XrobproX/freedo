@@ -41,6 +41,13 @@ type flowView struct {
 	} `json:"flowLimit"`
 }
 
+// shortFlowTiming sets the 1 C step and the 30 minute interval that the flow
+// tests step the clock by. The defaults are larger: see DefaultFlowHysteresisC.
+func shortFlowTiming(in *tado.Install) {
+	hysteresis, seconds := 1, 30*60
+	in.Options.FlowHysteresisC, in.Options.FlowMinIntervalSec = &hysteresis, &seconds
+}
+
 func boilerFlow(t *testing.T, url string) flowView {
 	t.Helper()
 	var v flowView
@@ -68,6 +75,7 @@ func pushOutdoor(t *testing.T, url string, tempC float64) {
 func TestFlowCurveFollowsOutdoor(t *testing.T) {
 	hysteresis := 2
 	in := windowInstall(t, func(in *tado.Install) {
+		shortFlowTiming(in)
 		in.Options.FlowCurves = map[int]tado.FlowCurve{1: testCurve}
 		in.Options.FlowHysteresisC = &hysteresis
 		in.Options.FlowLimitC = new(48)
@@ -85,15 +93,8 @@ func TestFlowCurveFollowsOutdoor(t *testing.T) {
 	served(48, "before any reading")
 	pushOutdoor(t, url, 0) // 53.75 -> 54
 	v := boilerFlow(t, url)
-	if c := v.FlowLimit.Circuits[0]; !c.Curve || c.ComputedC == nil || *c.ComputedC != 54 || c.ServedC != 48 || c.ChangedAt != nil {
-		t.Fatalf("inside the first interval: %+v, want computed 54 and served 48", c)
-	}
-
-	clock.advance(30 * time.Minute)
-	pushOutdoor(t, url, 0)
-	v = boilerFlow(t, url)
-	if c := v.FlowLimit.Circuits[0]; c.ServedC != 54 || c.ChangedAt == nil || c.Fetched {
-		t.Fatalf("after the interval: %+v, want 54 served, changed, not fetched", c)
+	if c := v.FlowLimit.Circuits[0]; !c.Curve || c.ComputedC == nil || *c.ComputedC != 54 || c.ServedC != 54 || c.ChangedAt == nil || c.Fetched {
+		t.Fatalf("first value after the start: %+v, want 54 served at once, changed, not fetched", c)
 	}
 
 	clock.advance(time.Minute)
@@ -137,10 +138,43 @@ func TestFlowCurveFollowsOutdoor(t *testing.T) {
 	}
 }
 
+// TestFlowCurveDefaultTimingHoldsTwoHours: with the default timing a curve step
+// after the first value waits 2 hours, not 30 minutes, and needs a change of 2 C.
+func TestFlowCurveDefaultTimingHoldsTwoHours(t *testing.T) {
+	in := windowInstall(t, func(in *tado.Install) {
+		in.Options.FlowCurves = map[int]tado.FlowCurve{1: testCurve}
+		in.Options.FlowLimitC = new(48)
+	})
+	clock := newTestClock(windowStart)
+	_, url := newWindowDaemon(t, in, clock, nil)
+	served := func() float64 { return boilerFlow(t, url).FlowLimit.Circuits[0].ServedC }
+
+	pushOutdoor(t, url, 0) // 53.75 -> 54
+	if got := served(); got != 54 {
+		t.Fatalf("first value: served %g, want 54 at once", got)
+	}
+	clock.advance(time.Hour + 59*time.Minute)
+	pushOutdoor(t, url, 3) // 50
+	if got := served(); got != 54 {
+		t.Fatalf("before 2 hours: served %g, want 54", got)
+	}
+	clock.advance(time.Minute)
+	pushOutdoor(t, url, 3)
+	if got := served(); got != 50 {
+		t.Fatalf("after 2 hours: served %g, want 50", got)
+	}
+	clock.advance(2 * time.Hour)
+	pushOutdoor(t, url, 2) // 51.25 -> 51, 1.25 C from 50
+	if got := served(); got != 50 {
+		t.Fatalf("a change under 2 C: served %g, want 50", got)
+	}
+}
+
 // TestFlowCurveDisableRestoresDefault: disabling a curve hands the circuit
 // back to options.flow_limit_c at once.
 func TestFlowCurveDisableRestoresDefault(t *testing.T) {
 	in := windowInstall(t, func(in *tado.Install) {
+		shortFlowTiming(in)
 		in.Options.FlowCurves = map[int]tado.FlowCurve{1: testCurve}
 		in.Options.FlowLimitC = new(48)
 	})
@@ -153,6 +187,7 @@ func TestFlowCurveDisableRestoresDefault(t *testing.T) {
 		t.Fatalf("served %g, want 60", got)
 	}
 	off := windowInstall(t, func(in *tado.Install) {
+		shortFlowTiming(in)
 		curve := testCurve
 		curve.Enabled = false
 		in.Options.FlowCurves = map[int]tado.FlowCurve{1: curve}
@@ -233,7 +268,7 @@ func TestInstallAPIPatchesFlowOptions(t *testing.T) {
 		t.Errorf("default flow_limit_c = %v, want null", view["flow_limit_c"])
 	}
 	for key, want := range map[string]float64{
-		"outdoor_max_age_sec": 3600, "flow_hysteresis_c": 1, "flow_min_interval_sec": 1800,
+		"outdoor_max_age_sec": 3600, "flow_hysteresis_c": 2, "flow_min_interval_sec": 7200,
 	} {
 		if view[key] != want {
 			t.Errorf("default %s = %v, want %g", key, view[key], want)

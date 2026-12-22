@@ -4,6 +4,7 @@
 	import { errorText } from '#lib/actions.ts';
 	import AddDevice from '#lib/AddDevice.svelte';
 	import CircuitForm from '#lib/CircuitForm.svelte';
+	import CloudImport from '#lib/CloudImport.svelte';
 	import ConfirmDialog from '#lib/ConfirmDialog.svelte';
 	import { refusal } from '#lib/backup.ts';
 	import { data } from '#lib/data.svelte.ts';
@@ -29,6 +30,7 @@
 	const timezone = $derived(zoneDraft ?? (install.info?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone));
 	// The daemon names a set utc_offset_min "fixed offset", in English.
 	const zoneLabel = $derived(health?.timezone?.name === 'fixed offset' ? t('settings.timezone.fixed') : (health?.timezone?.name ?? ''));
+	let cloudImport: CloudImport | undefined = $state();
 	let busy = $state(false);
 	let boilerBusy = $state(false);
 	let calibrateBusy = $state(false);
@@ -88,6 +90,7 @@
 				<header><h2>{t('setup.radio')}</h2><div class="row">{@render badge(steps.radio, true)}</div></header>
 				{#if steps.radioProblem === 'noRadio'}
 					<p>{t('setup.radio.none')}</p>
+					<p class="small muted">{t('setup.radio.firmware')} <a href={resolve('/settings')}>{t('nav.settings')}</a></p>
 				{:else}
 					{#if steps.calibration === 'measuring'}
 						<p>{t('setup.radio.measuring', { readings: health?.calibration?.readings ?? 0, want: health?.calibration?.want ?? 0 })}</p>
@@ -129,6 +132,9 @@
 					</ul>
 				{/if}
 				<RoomForm />
+				<div class="row">
+					<button class="btn" type="button" onclick={() => cloudImport?.show()}><Icon name="download" size={18} />{t('cloud.title')}</button>
+				</div>
 			</li>
 
 			<li class="panel" data-step="transmit" data-state={steps.transmit}>
@@ -196,6 +202,8 @@
 		</section>
 	{/if}
 </section>
+
+<CloudImport bind:this={cloudImport} />
 
 <ConfirmDialog
 	bind:this={calibrateDialog}

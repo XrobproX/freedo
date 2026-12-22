@@ -41,7 +41,9 @@
         "title": "freedo options",
         "menu_options": {
           "rooms": "Rooms",
-          "outdoor": "Outdoor temperature"
+          "outdoor": "Outdoor temperature",
+          "changes": "Changes from Home Assistant",
+          "cloud": "Import from tado"
         }
       },
       "rooms": {
@@ -73,14 +75,57 @@
         "data_description": {
           "outdoor_entity": "Sent to freedo on each change and every 15 minutes. It drives the weather curves of the flow limit."
         }
+      },
+      "changes": {
+        "title": "Changes from Home Assistant",
+        "description": "A thermostat card, a voice assistant or an automation sets the temperature of a room with an action that has no end rule. freedo gives that change the rule below. The action freedo.set_overlay keeps its own rule. Hot water is not affected.",
+        "data": {
+          "setpoint_end_rule": "Ends",
+          "setpoint_end_sec": "Timer length"
+        },
+        "data_description": {
+          "setpoint_end_rule": "Until I end it keeps the change until the room returns to its program.",
+          "setpoint_end_sec": "Used only by For a set time: 1 minute to 7 days."
+        }
+      },
+      "cloud": {
+        "title": "Import from tado",
+        "description": "Open the link, log in to your tado account and confirm the code **{code}**. Then submit this form.\n\n[{url}]({url})\n\nfreedo reads your rooms, schedules and room settings once. It changes nothing in your tado account and keeps no login. The read takes about five requests for each room from the daily limit of your account.\n\nYour devices are not imported. They still pair with freedo one by one."
+      },
+      "cloud_home": {
+        "title": "Home",
+        "data": {
+          "home": "Home to import"
+        }
+      },
+      "cloud_rooms": {
+        "title": "Rooms to import",
+        "description": "A room with a name in the second column exists in freedo. If you select it, its schedule and its settings are replaced. The other rooms are new.\n\n| tado | freedo | Schedule |\n|---|---|---|\n{rooms}",
+        "data": {
+          "room": "Rooms"
+        },
+        "data_description": {
+          "room": "A new room heats only after you pair its devices with freedo. A device that joins the room takes the schedule."
+        }
       }
     },
     "error": {
-      "write_failed": "freedo refused the change. The Home Assistant log shows the reason."
+      "write_failed": "freedo refused the change. The Home Assistant log shows the reason.",
+      "timer_length": "Set a timer length of 1 minute to 7 days.",
+      "cloud_pending": "tado does not show the login as confirmed yet. Confirm it on the tado page, wait a few seconds and submit again.",
+      "cloud_expired": "The login expired or was refused. Use the new link.",
+      "cloud_failed": "The tado cloud did not answer as expected. The Home Assistant log shows the reason. Submit again.",
+      "cloud_read_failed": "freedo could not read the home. The Home Assistant log shows the reason. Log in again with the new link.",
+      "cloud_choose": "Select one room at least."
     },
     "abort": {
       "not_loaded": "The integration is not loaded. Load it, then open the options again.",
-      "no_heating_zone": "The installation declares no room."
+      "no_heating_zone": "The installation declares no room.",
+      "cloud_done": "Imported: {rooms}. Pair the devices of these rooms to let freedo heat them.",
+      "cloud_refused": "freedo refused the import: {error}",
+      "cloud_no_room": "The tado account has no room to import.",
+      "cloud_rate_limit": "Your tado account has no request left for today. Try again tomorrow.",
+      "cloud_unreachable": "The tado cloud is not reachable."
     }
   },
   "device": {
@@ -99,7 +144,8 @@
               "device_fault": "Device fault",
               "valve_warning": "Valve warning",
               "device_offline": "Device offline",
-              "boiler_fault": "Boiler fault"
+              "boiler_fault": "Boiler fault",
+              "heat_demand_lost": "Heat demand lost"
             }
           }
         }
@@ -113,7 +159,8 @@
       "fault": { "name": "Fault" },
       "comms_warning": { "name": "Communication warning" },
       "valve_warning": { "name": "Valve warning" },
-      "boiler_fault": { "name": "Boiler fault" }
+      "boiler_fault": { "name": "Boiler fault" },
+      "boiler_data_stale": { "name": "Boiler data not updated" }
     },
     "sensor": {
       "flow_temperature": { "name": "Flow temperature" },

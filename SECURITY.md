@@ -51,7 +51,7 @@ and `{ref}` stand for a zone number, a device and a device reference:
 - Device: `POST /api/nodes/{id}/childlock`, `/identify` and `/reboot`, and
   `PUT /api/install/devices/{ref}/label` (the label alone, no other field).
 - Installation, read: `GET /api/install`, `/api/install/devices`,
-  `/api/install/devices/{ref}/removal`, `/api/install/zones` and `/api/install/circuits`.
+  `/api/install/devices/{ref}/removal`, `/api/install/devices/{ref}/interface_module`, `/api/install/zones` and `/api/install/circuits`.
 - Installation, write: `PUT /api/install/timezone` (the time zone alone), `PUT /api/install/boiler` (the
   boiler and flow limit options alone), `POST /api/install/devices`,
   `PUT /api/install/devices/{ref}/zone` (the zone claim alone), `DELETE /api/install/devices/{ref}`,
@@ -66,7 +66,7 @@ So a Home Assistant user, without the token, can read the state of the plant, se
 write and remove the home and the away program of a zone, create, rename, delete and switch the program
 presets, switch zones off, switch the home between home and away, set the flow limit, set the temperature
 offset of a room, switch the statistics on or off and delete them, rename a device,
-lock or identify a valve, and restart a valve or the wall thermostat. A restarted device does not answer
+lock or identify a valve, and restart a valve, the wall thermostat or a wireless temperature sensor. A restarted device does not answer
 for about a minute and then joins again with its stored key. A preset holds the weekly programs of the zones, so managing the presets is
 managing the weekly schedules: it gives no control over the plant that a schedule write does not already
 give. Only a preset that is active reaches the devices.
@@ -97,7 +97,13 @@ One route returns the network key: `GET /api/state/export`, the whole database. 
 `POST /api/state/import` replaces the network key, the identity and the installation. Every Home
 Assistant user can reach ingress, so these two routes are a class of their own, listed in
 `internal/daemon/ingress_admin_routes.json`. The same class holds `POST /api/radio/calibrate`, which
-forgets the receiver calibration and moves the radio register. The daemon serves them without the token only when all of
+forgets the receiver calibration and moves the radio register, and the import from the tado cloud
+(`/api/install/import`, `/api/install/import/login` and `/api/install/import/read`). It reads a tado account,
+whose access token stays in the memory of the daemon for at most 10 minutes. The class also holds the routes
+that write the firmware of the radio bridge, read its image and move the add-on to another bridge
+(`POST /api/bridge/firmware`, `GET /api/bridge/firmware/image`, `POST /api/bridge/link`). The last one writes `bridge_address` and
+`bridge_key` into the options of the add-on itself in place of `serial_port`, which the Supervisor allows
+every add-on. The daemon serves them without the token only when all of
 this holds:
 
 - the TCP connection comes from the gateway address `172.30.32.2`;
@@ -125,6 +131,17 @@ uses none of that. The permission does not change the security rating that the S
 rating falls for a Supervisor role `manager` or `admin`, a disabled AppArmor profile, the host network,
 the host PID namespace, privileged capabilities, Docker access and full access, and this add-on asks for
 none of them.
+
+### Interface module id: Home Assistant administrators only
+
+`PUT /api/install/devices/{ref}/interface_module` sets or clears the interface module id of a wall thermostat. The id
+selects the firmware image of the boiler interface, so a wrong id stops that interface and the boiler gets no
+heat demand. The daemon accepts only ids of known wall thermostat images. The route is in
+`internal/daemon/ingress_admin_routes.json`, the same class as the backup, and the same rules apply: from
+the gateway address it passes without the token only for an active Home Assistant administrator, a user who
+is not an administrator gets `403`, and every other source needs the token. The read,
+`GET /api/install/devices/{ref}/interface_module`, is one of the dashboard calls and needs no token from the
+gateway.
 
 The API uses plain HTTP. There is no TLS, so the token and all data cross the network in clear
 text. Run the daemon on a trusted network, or put a TLS proxy in front. Without a token the daemon

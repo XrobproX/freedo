@@ -100,10 +100,10 @@ func (e *EmuState) takeDeviceOverlay(zone int, dev []byte, body []byte) {
 		key := zoneKey(zone, "z/s")
 		before := e.zoneHeating(zone)
 		e.storeZoneState(zone, "z/s", encodeTLVs(mergeConfigTLVs(parseTLVList(e.zoneState[key]), updates)))
+		e.noteZoneWrite(zone, before)
 		e.heldOverlays[zone] = heldOverlay{written: e.zoneHeating(zone), replaced: before}
 		e.restateDeviceOverlay(zone)
 	}
-	delete(e.zoneWrites, zone)
 	e.overlayReports = append(e.overlayReports, OverlayReport{Zone: zone, Device: hexEUI(dev)})
 }
 
@@ -115,20 +115,22 @@ func (e *EmuState) takeDeviceOverlay(zone int, dev []byte, body []byte) {
 func (e *EmuState) endDeviceOverlay(zone int, dev []byte) {
 	auto := []TLV{{Tag: "6240", Val: []byte{overlayAuto}}}
 	key := zoneKey(zone, "z/s")
+	before := e.zoneHeating(zone)
 	e.storeZoneState(zone, "z/s", encodeTLVs(mergeConfigTLVs(parseTLVList(e.zoneState[key]), auto)))
+	e.noteZoneWrite(zone, before)
 	delete(e.heldOverlays, zone)
 	if ns, ok := e.nodes[hexEUI(dev)]; ok && ns.holdsZone(zone) && len(ns.raw["6240"]) == 1 {
 		e.cacheTLVs(ns, auto, "", ClassData, e.name(dev), "self", "")
 	}
 	e.restateDeviceOverlay(zone)
-	delete(e.zoneWrites, zone)
 	e.overlayReports = append(e.overlayReports, OverlayReport{Zone: zone, Device: hexEUI(dev), End: true})
 }
 
 // restateDeviceOverlay rebuilds the zone writes queued before a device overlay
 // on a heating zone: each one restates the block the zone held before, so it
-// would undo the overlay on delivery. A write on the air stays, and so does
-// one that marks an event (6440 or a zone configuration tag). Each node that
+// would undo the overlay on delivery. A write on the air stays, except the
+// automatic rewrite of a stale report: it restates an older block. A write that
+// marks an event stays (6440 or a zone configuration tag). Each node that
 // lost a write takes one rewrite of the overlay, with the head and the 62e0 of
 // now.
 func (e *EmuState) restateDeviceOverlay(zone int) {
@@ -139,7 +141,7 @@ func (e *EmuState) restateDeviceOverlay(zone int) {
 		q := e.queue[key]
 		kept := make([]*queuedDownlink, 0, len(q))
 		for _, d := range q {
-			if d.zoneBlock && d.zone == zone && !d.inFlight && len(zoneWriteEvents(d.coap)) == 0 {
+			if d.zoneBlock && d.zone == zone && (!d.inFlight || d.staleRewrite) && len(zoneWriteEvents(d.coap)) == 0 {
 				e.recordDownlinkOutcome(key, d, "superseded", "device-overlay")
 				continue
 			}
@@ -182,7 +184,7 @@ func (e *EmuState) SetZoneOverlayTimer(zone int, targets []string, d time.Durati
 		}
 	}
 	for _, wire := range wires {
-		e.armOverlayTimer(wire, zone, d, e.zoneKind(zone) == dhwZoneKind, false, rule)
+		e.armOverlayTimer(nil, wire, zone, d, e.zoneKind(zone) == dhwZoneKind, false, rule)
 	}
 	return nil
 }

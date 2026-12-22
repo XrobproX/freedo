@@ -34,6 +34,7 @@ type DeviceKind string
 const (
 	KindValve      DeviceKind = "valve"      // thermostatic valve, serial VA...
 	KindThermostat DeviceKind = "thermostat" // wall thermostat, boiler side, serial RU...
+	KindSensor     DeviceKind = "sensor"     // wireless temperature sensor, serial SU...
 	KindBridge     DeviceKind = "bridge"     // internet bridge, serial IB...
 )
 
@@ -246,6 +247,10 @@ type Options struct {
 	// default) or the coordinator, which then runs the zone controller on an
 	// external room temperature. See zone_owner.go.
 	ZoneOwners map[int]string `yaml:"zone_owner"`
+	// ZoneMeasurePushes names when the coordinator pushes the measure of an owned
+	// heating zone to its members: MeasurePushMinute (the default) or
+	// MeasurePushChange. See zone_measure.go.
+	ZoneMeasurePushes map[int]string `yaml:"zone_measure_push"`
 	// AwayTemperatures holds the temperature a heating zone keeps in away, per
 	// zone. A zone outside the map, or at RoomMinC, is off in away.
 	AwayTemperatures map[int]float64 `yaml:"away_temperature_c"`
@@ -300,8 +305,8 @@ const DefaultLowBatteryCellMV = 1100
 const DefaultOfflineAfterSec = 60 * 60
 
 // batteryCells is the cell count of each battery-powered kind: two AA in a
-// valve, three AAA in the wall thermostat.
-var batteryCells = map[DeviceKind]int{KindValve: 2, KindThermostat: 3}
+// valve, three AAA in the wall thermostat and wireless temperature sensor.
+var batteryCells = map[DeviceKind]int{KindValve: 2, KindThermostat: 3, KindSensor: 3}
 
 // LowBatteryMV returns the low battery threshold of a device kind, 0 for a kind
 // that runs on no battery.
@@ -544,11 +549,11 @@ func (in *Install) checkDevices(c *issues, allowEmpty bool) {
 		d := &in.Devices[i]
 		p := fmt.Sprintf("devices[%d]", i)
 		switch d.Kind {
-		case KindValve, KindThermostat, KindBridge:
+		case KindValve, KindThermostat, KindSensor, KindBridge:
 		case "":
-			c.errf(p+".kind", "missing: one of valve, thermostat, bridge")
+			c.errf(p+".kind", "missing: one of valve, thermostat, sensor, bridge")
 		default:
-			c.errf(p+".kind", "unknown kind %q: one of valve, thermostat, bridge", d.Kind)
+			c.errf(p+".kind", "unknown kind %q: one of valve, thermostat, sensor, bridge", d.Kind)
 		}
 		b, err := ParseEUI(d.EUI)
 		if err != nil {
@@ -692,9 +697,9 @@ func (in *Install) checkMembers(c *issues, p string, z *Zone) []*Device {
 }
 
 // checkReporter validates the demand-reporter election. The election is
-// optional: a live installation runs with none declared, because the role is
-// already in each device's own store and reaches it in d/config tag 015e. What
-// is declared still has to name one resolvable member.
+// optional: a device-owned heating zone with none declared elects defaultElected,
+// and the warning names that device. What is declared still has to name one
+// resolvable member.
 func (in *Install) checkReporter(c *issues, p string, z *Zone, members []*Device) {
 	if z.Kind != ZoneHeating {
 		if len(z.Reporter) > 0 {
@@ -706,7 +711,24 @@ func (in *Install) checkReporter(c *issues, p string, z *Zone, members []*Device
 	case 1:
 	case 0:
 		if !in.Options.NoBoilerSet() {
-			c.warnf(p+".reporter", "heating zone %d elects no demand reporter: its d/config 015e records carry role 0x05 for every member, so the coordinator writes no primary bit", z.Number)
+			if in.Options.CoordinatorOwns(z.Number) {
+				c.warnf(p+".reporter", "heating zone %d elects no demand reporter: its d/config 015e records carry role 0x05 for every member, so the coordinator writes no primary bit", z.Number)
+			} else if len(members) > 0 {
+				d, why := defaultElected(in, z, members)
+				hint := ""
+				if len(members) > 1 {
+					hint = "; declare a reporter to choose another member"
+				}
+				c.warnf(p+".reporter", "heating zone %d elects no demand reporter: the coordinator elects %s by default, because %s%s", z.Number, d.Ref(), why, hint)
+			}
+		}
+		if !in.Options.CoordinatorOwns(z.Number) && len(members) > 0 {
+			elected, _ := defaultElected(in, z, members)
+			for _, m := range members {
+				if m.Kind == KindSensor && m != elected {
+					c.warnf(p+".reporter", "heating zone %d holds wireless sensor %s, which is not its demand reporter: in the firmware only the zone owner (role 0x0d) feeds its temperature to the zone", z.Number, m.Ref())
+				}
+			}
 		}
 		return
 	default:
@@ -721,6 +743,13 @@ func (in *Install) checkReporter(c *issues, p string, z *Zone, members []*Device
 	}
 	if !containsDevice(members, d) {
 		c.errf(p+".reporter", "%s is not a member of zone %d", d.Ref(), z.Number)
+	}
+	if !in.Options.CoordinatorOwns(z.Number) {
+		for _, m := range members {
+			if m.Kind == KindSensor && m != d {
+				c.warnf(p+".reporter", "heating zone %d holds wireless sensor %s, which is not its demand reporter: in the firmware only the zone owner (role 0x0d) feeds its temperature to the zone", z.Number, m.Ref())
+			}
+		}
 	}
 }
 
@@ -810,6 +839,7 @@ func (in *Install) checkOptions(c *issues) {
 	in.checkZoneOffsets(c)
 	in.checkZonePIDs(c)
 	in.checkZoneOwners(c)
+	in.checkZoneMeasurePush(c)
 	in.checkAwayTemperatures(c)
 	in.checkRadiatorsW(c)
 	in.checkSharedSpaces(c)
@@ -918,9 +948,11 @@ func (in *Install) ZoneMembers(n int) ([]*Device, error) {
 	return out, nil
 }
 
-// DemandReporter returns the member elected to publish the zone demand. A
-// heating zone the coordinator owns elects none: its members follow the
-// coordinator's measure, and their d/config 015e record carries no elected bit.
+// DemandReporter returns the member the configuration declares as the demand
+// reporter, and none for a heating zone the coordinator owns: its members follow
+// the coordinator's measure, and their d/config 015e record carries no elected
+// bit. A zone with no declared reporter has an elected device all the same
+// (ElectedDevice).
 func (in *Install) DemandReporter(n int) (*Device, error) {
 	z, err := in.ZoneByNumber(n)
 	if err != nil {
@@ -930,6 +962,83 @@ func (in *Install) DemandReporter(n int) (*Device, error) {
 		return nil, fmt.Errorf("tado: config: zone %d: the coordinator owns it, no member is elected", n)
 	}
 	return in.DeclaredReporter(n)
+}
+
+// ElectedDevice returns the device that holds the elected role (015e bit 3) of
+// zone n, and that the zone document names as owner (tags 63a0 and 6040). It is
+// the one source of that answer. A hot-water zone and a heating zone with a
+// declared reporter elect the declared reporter. A heating zone of owner
+// "device" with none elects defaultElected. A heating zone the coordinator owns
+// elects none.
+func (in *Install) ElectedDevice(n int) (*Device, error) {
+	z, err := in.ZoneByNumber(n)
+	if err != nil {
+		return nil, err
+	}
+	if z.Kind == ZoneHeating && in.Options.CoordinatorOwns(n) {
+		return nil, fmt.Errorf("tado: config: zone %d: the coordinator owns it, no member is elected", n)
+	}
+	declared, derr := in.DeclaredReporter(n)
+	if derr == nil || z.Kind != ZoneHeating {
+		return declared, derr
+	}
+	members, err := in.ZoneMembers(n)
+	if err != nil {
+		return nil, err
+	}
+	if len(members) == 0 {
+		return nil, fmt.Errorf("tado: config: zone %d has no member to elect", n)
+	}
+	d, _ := defaultElected(in, z, members)
+	return d, nil
+}
+
+// Election sources of ElectedSource.
+const (
+	ElectedDeclared = "declared"
+	ElectedDefault  = "default"
+)
+
+// ElectedSource tells how zone n got its elected device: the configuration
+// declares it, or freedo picks it (defaultElected). It is empty when the zone
+// has none.
+func (in *Install) ElectedSource(n int) string {
+	if _, err := in.ElectedDevice(n); err != nil {
+		return ""
+	}
+	if _, err := in.DeclaredReporter(n); err == nil {
+		return ElectedDeclared
+	}
+	return ElectedDefault
+}
+
+// defaultElected picks the member of a device-owned heating zone that holds
+// the elected role when the configuration declares no reporter, and returns the
+// reason. The firmware needs one device with bit 3 in every heating zone: only
+// that device feeds its sensor to the zone measure (4060). The order is the
+// measuring device the configuration declares, a wireless sensor, the wall
+// thermostat, then the first member, which is the device that entered the room
+// first. A lone member is the pick whatever its kind. members is not empty.
+func defaultElected(in *Install, z *Zone, members []*Device) (*Device, string) {
+	if z.MeasuringDevice != "" {
+		if d, err := in.Resolve(z.MeasuringDevice); err == nil {
+			return d, "it is the measuring device"
+		}
+	}
+	if len(members) == 1 {
+		return members[0], "it is the only member"
+	}
+	for _, pick := range []struct {
+		kind DeviceKind
+		why  string
+	}{{KindSensor, "it is the wireless sensor member"}, {KindThermostat, "it is the wall thermostat member"}} {
+		for _, d := range members {
+			if d.Kind == pick.kind {
+				return d, pick.why
+			}
+		}
+	}
+	return members[0], "it is the first member"
 }
 
 // DeclaredReporter returns the member the configuration names as the demand

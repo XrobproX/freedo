@@ -31,7 +31,7 @@ This is heavily AI-assisted work. The code and the documentation were written la
 
 ## What it is
 
-freedo replaces the tado internet bridge for the radiator valves and wall thermostats that it
+freedo replaces the tado internet bridge for the radiator valves, wall thermostats and wireless temperature sensors that it
 coordinates. The coordinator is a Go daemon. It talks over a serial link to an ESP32 with a CC1101
 radio, and it serves a local HTTP API. A Home Assistant integration uses that API. The daemon
 keeps the plant under local control, with no cloud.
@@ -94,8 +94,7 @@ Tested only with automated tests and synthetic fixtures:
 - Away temperatures, away programs and the end rule `until_auto_change`.
 - A network that starts with no paired device, and the pairing of a wall thermostat.
 - A window that a valve detects.
-- The Router Advertisement gateway and DNS addresses (`router_gateway`, `router_dns`) and the zone
-  configuration of a heating zone with no circuit.
+- The Router Advertisement gateway and DNS addresses (`router_gateway`, `router_dns`).
 - A schedule document with several day programs, the program profiles and the offline schedule
   (devices run the program alone).
 - Firmware transfer to a device. No block was ever sent on air.
@@ -130,20 +129,25 @@ No record covers a long run or a long outage of the coordinator.
   joins the network of freedo. The pairing ran on air for one valve. Only automated tests cover a
   network that starts with no paired device. You lose the tado app and the cloud functions for those
   devices. The
-  rooms and schedules that you set in the tado app do not move to freedo. You describe the rooms again
-  in the dashboard or through the API, and the schedules in the dashboard, Home Assistant or the API. To go back,
+  integration can import the rooms, schedules and room settings of the tado app. Without the import, you
+  describe the rooms in the dashboard or through the API, and the schedules in the dashboard, Home Assistant or the API. To go back,
   pair the devices to the tado bridge again. That procedure belongs to the tado bridge and is not
   documented or tested here. freedo has no leave command and no remote detach. A device leaves its
   network only when you hold its button.
-- A setup import from the tado cloud is planned: rooms, schedules and settings. The devices still pair from
-  scratch. It is not available.
-- Supported hardware: the valves and the wall thermostats of the V3+ line. Other device types
-  (wireless receiver, extension kit, wireless sensor) are not supported, because no capture of
+- The setup import reads the tado cloud once: rooms, active schedules, window detection, early start, the
+  end rule of a change on a device and the away temperature. It runs in the options of the Home Assistant
+  integration and stores no login. The devices still pair from scratch, and settings of a device are not
+  imported. See [Import from tado](custom_components/freedo/README.md#import-from-tado).
+- Supported hardware: the valves, wall thermostats and wireless temperature sensors (`SU`) of the V3+ line. Other device types
+  (wireless receiver, extension kit) are not supported yet, because no complete capture of
   them exists. See [Supported devices](#supported-devices) for the other tado lines.
 - A circuit needs a wall thermostat as its heat source. A heating zone with no circuit gets a zone
-  configuration without the circuit tag and without the heat source among the members. No device has
-  run this configuration, and the install check warns about such a zone. A plant of valves without a
-  wall thermostat is not supported yet.
+  configuration without the circuit tag and without the heat source among the members. Two plants of
+  other users run such zones on air with `no_boiler` on: one with valves and a wireless sensor alone in
+  its zone and no wall thermostat ([#7](https://github.com/CappyT/freedo/issues/7)), one with rooms of
+  valves only ([#34](https://github.com/CappyT/freedo/issues/34)). Turn `no_boiler` on for a plant
+  without a boiler connection: the install check then does not warn about the missing circuits. A
+  wireless sensor that owns a zone with valves is not verified on air.
 - The boiler energy estimate needs a boiler that reports its modulation over OpenTherm. A boiler on a
   relay has no estimate yet.
 - Geofencing, push notifications and multiple users are not part of the daemon. Home Assistant provides
@@ -160,7 +164,7 @@ models come from the tado article
 | V1 | 2012-2014 | Box BX02, temperature sensor TS02 | Gateway GW01 | Not supported: a different system. |
 | V2 | 2014-2016 | Smart Thermostat RU01, extension kit BU01 | Bridge GW02 | Not tested. Probably the same radio protocol, see [#25](https://github.com/CappyT/freedo/issues/25). |
 | V3 | 2016-2018 | Smart Thermostat RU01, Smart Radiator Thermostat VA01 | Internet Bridge IB01 | VA01 tested with firmware 54.20: pairing and setpoints, including `2.05` responses. Other V3 devices not tested. |
-| V3+ | since 2018 | Wired Smart Thermostat RU02, Smart Radiator Thermostat VA02, Wireless Receiver BR02/BP02, Wireless Temperature Sensor SU02 | Internet Bridge IB01 | Valves and wired thermostat supported. Wireless receiver and sensor not supported. |
+| V3+ | since 2018 | Wired Smart Thermostat RU02, Smart Radiator Thermostat VA02, Wireless Receiver BR02/BP02, Wireless Temperature Sensor SU02 | Internet Bridge IB01 | Valves, wired thermostat and wireless sensor (SU02) supported. Wireless receiver not supported. |
 | tado X | since 2024 | RU04, RU05, VA04, SU04, SU05 and others | Bridge X IB02 | Not supported: Thread and Matter use a different radio. |
 
 V2 is probable because tado documents a swap from the GW02 to the IB01 in which the installed
@@ -434,8 +438,8 @@ what is not verified on air. The routes are in [`docs/API.md`](docs/API.md). The
 
 | Function | Status | Notes |
 |---|---|---|
-| Manual change with the four end rules: manual, timer, until the next block, until the next automatic change | equal | `until_auto_change` writes `6240=1`, captured for rooms. No capture holds the end of that overlay. For hot water the value is not verified. |
-| Switch a zone off | equal | The form "off until the next block" is captured. The manual form is not. |
+| Manual change with the four end rules: manual, timer, until the next block, until the next automatic change | equal | `until_auto_change` writes `6240=1`, captured for rooms. The end of that overlay is captured for a room, at a switch to away. For hot water the value is not verified. |
+| Switch a zone off | equal | The form "off until the next block" and the manual form are captured. |
 | Resume the program, for a zone or for the whole home | equal | |
 | Boost for a zone or for all zones | equal | Home Assistant sends one command for each zone. |
 | Weekly schedule and copy | equal | In use on one plant: the rooms follow the blocks, and an edit reaches the valves. Several day programs in one document are not verified on air. |
@@ -449,12 +453,12 @@ what is not verified on air. The routes are in [`docs/API.md`](docs/API.md). The
 | Open window detection | equal | The valves detect the window. The detection and its time are room options. A reset from the dashboard or from Home Assistant ends a window of any source. A contact sensor that closes ends only its own hold. On one plant the wall thermostat detected a window and a reset ended it. No detection by a valve was observed. |
 | Hot water: on, temperature, program | equal | The daemon keeps the program and writes the thermostat at each block change. |
 | Child lock | equal | Valves only. The wall thermostat firmware has no child lock. In use on one plant. |
-| Identify a device | equal | Valves and the wall thermostat in a zone. The thermostat shows "Hi!" on its display. |
+| Identify a device | equal | Valves, wall thermostats and wireless sensors in a zone. The thermostat and sensor show "Hi!" on their display. |
 | Display orientation and change notice | equal | A full `d/config` write homes the valve motor, as with the commercial bridge. |
 | Valve calibration | equal | The command comes from firmware and ran on one valve. A `2.xx` answer does not guarantee the stroke. |
 | Temperature correction | equal | Two modes. `config` homes the motor. `dbg2` ran on one valve and is in no capture. A Home Assistant automation or Better Thermostat can write the correction from a sensor through the Offset number entity. |
 | Room temperature from an outside sensor | extra | Home Assistant chooses for each room a device of the room or the sensor. With the sensor the coordinator owns the zone (next row), and the controller and the learners read the sensor. A room that a device measures ignores the sensor: the daemon answers 409 and Home Assistant lists the room in a repair issue. |
-| Coordinator as zone owner | extra | The zone document names the daemon as owner and measuring endpoint. The daemon runs the valve controller on the outside sensor, serves the measure on `z<N>` and pushes it to the members every minute. The valves of the zone lose the election (role `0x05`), follow the pushed demand and the wall thermostat reads the measure from the daemon. Runs on one plant on six rooms, a zone with two valves and a zone with the wall thermostat included. |
+| Coordinator as zone owner | extra | The zone document names the daemon as owner and measuring endpoint. The daemon runs the valve controller on the outside sensor, serves the measure on a two-digit path (`z01` to `z99`) and pushes it to the members every minute. The valves of the zone lose the election (role `0x05`), follow the pushed demand and the wall thermostat reads the measure from the daemon. Runs on one plant on six rooms, a zone with two valves and a zone with the wall thermostat included. |
 | Manage rooms and devices | equal | The dashboard creates, renames and deletes rooms, creates and deletes circuits, moves and renames devices, and sets the measuring device, the demand reporter and the room options. Home Assistant has the same room options and maps each room to an area. The controller gains, the network key and the identity of the network are in the API only. No device reports the offset that it holds, so the dashboard does not show it. A device declared without a serial takes it from its first request. Home Assistant follows a change within one poll. The page Rooms and devices is in use on one plant. |
 | Interface | equal | A web dashboard on the daemon monitors and controls the zones, the hot water, the boiler and the devices, and manages the schedules, the profiles and the installation. The control pages and the page Rooms and devices are in use on one plant. The page First setup did not run on a plant that starts empty. |
 | Pair a device | partial | The dashboard and the API pair a device. Both flows ran on air on one valve. A device can miss the first pair command: send it again. The integration opens the window, lists the waiting devices and sends the pair command to a device that freedo holds (service `freedo.pair`). Missing: the integration cannot add a new device, and its hub device links to the dashboard for that. Not verified on air: a wall thermostat and a network with no paired device. |
@@ -463,11 +467,11 @@ what is not verified on air. The routes are in [`docs/API.md`](docs/API.md). The
 | Flow limit | equal | The fixed limit is verified on air through the OpenTherm reading. |
 | Weather curve and automatic flow adaptation | equal | The curve has two points. The adaptation is a local controller and not the cloud algorithm. It is off by default. Not verified on air. |
 | Default weather curve for the flow limit | equal | A built-in curve under `flow_limit_c`, fitted on one plant and one season of monthly means. It is not the cloud algorithm. Home Assistant must feed the outdoor temperature. It is off by default. The page Boiler setup switches it and draws it. On one plant since 2026-10-21. Checked against the monthly reduction of the tado cloud on the same plant over one season: within 0.6 C from 3.6 to 19 C outdoors, except one month of 1.8 C at the start of the season, and equal to the live cloud value at 8 C. Below 3 C it is an extrapolation. |
-| Boiler telemetry and faults | equal | The dashboard shows the boiler fault codes on the page Boiler and in a banner on every page. Home Assistant has the binary sensor Boiler fault with the codes. A code is a number of the boiler maker, and freedo gives it no meaning. Not seen on a real boiler fault. |
+| Boiler telemetry and faults | equal | The dashboard shows the boiler fault codes on the page Boiler, in the alert strip of the home page and in a banner on every page. `/api/health` raises the alert `boilerFault` on the heat source thermostat. Home Assistant has the binary sensor Boiler fault with the codes. A code is a number of the boiler maker, and freedo gives it no meaning. Not seen on a real boiler fault. |
 | Energy and gas estimate | equal | Estimated from modulation and name-plate data. Not a measurement. The page Boiler setup holds the name-plate data, with a guide to the manual of the boiler. Gas meter readings, from the page Boiler or from Home Assistant, give an estimated meter value and, after two readings, a correction factor: 0.958 on one plant over 7 m3. With the statistics on, the page Consumption shows the fuel, the heat and the cost per day and per month from a price per unit. |
 | Air comfort | partial | The room screen judges the room from its temperature and humidity, with the ranges of EN 16798-1 category II, and warns of a mould risk from 70 %. The outdoor air freshness of the cloud needs outdoor data and is missing. |
 | History and reports | partial | Optional statistics in the daemon, off by default: a sample of each room and of the boiler every 5 minutes for 90 days, daily totals for 13 months, and the heat-ups of each room. The room report shows one day with the temperature, the target, the heating demand, the humidity and the heating periods, with their cause and, for a rise of the program, the time to reach the target. Runs on one plant with add-on 0.10.0. Home Assistant records the history of every entity as well. |
-| Notifications | equal | In Home Assistant, the event entity Alert raises one event when an alert starts, and the blueprint `alert_notification.yaml` sends a notification for a low battery, a device fault, a valve warning, an offline device, a boiler fault and a window that stays open. The texts are English. Needs Home Assistant: the daemon sends no notification. Not run on a real plant. |
+| Notifications | equal | In Home Assistant, the event entity Alert raises one event when an alert starts, and the blueprint `alert_notification.yaml` sends a notification for a low battery, a device fault, a valve warning, an offline device, a boiler fault, a lost heat demand and a window that stays open. The texts are English. Needs Home Assistant: the daemon sends no notification. Not run on a real plant. |
 | Several users | equal | Through Home Assistant: under ingress every Home Assistant user can use the dashboard. The daemon API has one bearer token. |
 | HomeKit | not implemented | |
 | Duration of a change made on a valve | equal | The rule is applied by the daemon. No capture holds the thermostat buttons. |

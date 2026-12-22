@@ -125,6 +125,7 @@ type Live struct {
 	lifecycleErr    atomic.Value
 	closeErr        error
 	kindCounters
+	linkCounters
 	// airtimeLimit is the airtime limit option: it never changes after the start.
 	airtimeLimit bool
 	// airtime is the last reading of the firmware budget. The loop goroutine
@@ -921,6 +922,16 @@ func (r *Live) drainCSL() (bool, error) {
 		r.publishAcks([][]byte{event.Inbound.Payload})
 		return true, nil
 	}
+	if bad := event.BadFrame; bad != nil {
+		// The record comes before the completion of its job, so the job is still pending.
+		action := r.cslPending[bad.ID].action
+		addrs := ""
+		if bad.Head {
+			addrs = describeMACHead(bad.Frame.Payload, r.macPeers(action))
+		}
+		logCRCDrop("csl "+bad.Window.String(), action.Node, bad.Frame, addrs)
+		return true, nil
+	}
 	completion := event.Completion
 	if completion == nil {
 		return false, nil
@@ -942,6 +953,7 @@ func (r *Live) drainCSL() (bool, error) {
 		r.noteUnbookedTrain(pending.action.Bytes, completion.Result)
 	}
 	r.countJob(pending.action, completion.Result)
+	r.countLink(pending.action.Bytes, completion.Result, r.now())
 	logCSLTx(pending.action, pending.bootstrap, completion.Result, completion.Err)
 	if pending.group != 0 {
 		group := r.cslGroups[pending.group]
@@ -1038,13 +1050,29 @@ func cslCompletionFrames(result *cc1101.CSLTxResult) [][]byte {
 }
 
 // LogCRCDrop records a frame the chip received with a failed PHY CRC. The ESP
-// hands such frames up on the CSL paths; decrypting one fails the MIC.
+// reports the first bytes of such a frame in the ACK and follow windows of a
+// queued job (path "csl ack" or "csl follow"). len is the length byte as the
+// chip received it, which a bit error can change.
 func LogCRCDrop(path, node string, frame *cc1101.RxFrame) {
+	logCRCDrop(path, node, frame, "")
+}
+
+// logCRCDrop is LogCRCDrop with the seq and address fields that describeMACHead
+// returns, which sit before rssi.
+func logCRCDrop(path, node string, frame *cc1101.RxFrame, addrs string) {
 	if node != "" {
 		path += " node=" + node
 	}
-	log.Printf("%s: dropped CRC-failed frame len=%d rssi=%.1f lqi=%d head=%x",
-		path, len(frame.Payload), frame.RSSIdBm, frame.LQI, frame.Payload[:min(len(frame.Payload), 3)])
+	length := len(frame.Payload)
+	if frame.WireLen != 0 {
+		length = frame.WireLen
+	}
+	freqest := ""
+	if frame.HasFreqEst {
+		freqest = fmt.Sprintf(" freqest=%d", frame.FreqEst)
+	}
+	log.Printf("%s: dropped CRC-failed frame len=%d%s rssi=%.1f lqi=%d%s head=%x",
+		path, length, addrs, frame.RSSIdBm, frame.LQI, freqest, frame.Payload[:min(len(frame.Payload), 3)])
 }
 
 func (r *Live) publishCSLCompletion(completion CSLCompletion) {
@@ -1268,6 +1296,7 @@ func (r *Live) sendActions(actions []tado.Action) (ImmediateResult, error) {
 				r.noteUnbookedTrain(action.Bytes, cslResult)
 			}
 			r.countJob(action, cslResult)
+			r.countLink(action.Bytes, cslResult, r.now())
 			logCSLTx(action, bootstrap, cslResult, err)
 			if err != nil {
 				return result, err
@@ -1326,12 +1355,16 @@ func formatCSLTx(action tado.Action, bootstrap bool, result *cc1101.CSLTxResult,
 		follow = len(result.Follow)
 		dropped = result.Dropped
 	}
-	if err != nil {
-		return fmt.Sprintf("node=%s short=%s queue=%t bootstrap=%t sent=%d ack=%t follow=%d dropped=%d reason=%q error=%v",
-			action.Node, cslShort(action.Bytes), action.QueueAttempt, bootstrap, sent, ack, follow, dropped, action.Reason, err)
+	mid := "-"
+	if action.QueueAttempt {
+		mid = fmt.Sprintf("%04x", action.QueueMID)
 	}
-	return fmt.Sprintf("node=%s short=%s queue=%t bootstrap=%t sent=%d ack=%t follow=%d dropped=%d reason=%q",
-		action.Node, cslShort(action.Bytes), action.QueueAttempt, bootstrap, sent, ack, follow, dropped, action.Reason)
+	if err != nil {
+		return fmt.Sprintf("node=%s short=%s queue=%t bootstrap=%t sent=%d ack=%t follow=%d dropped=%d reason=%q error=%v mid=%s",
+			action.Node, cslShort(action.Bytes), action.QueueAttempt, bootstrap, sent, ack, follow, dropped, action.Reason, err, mid)
+	}
+	return fmt.Sprintf("node=%s short=%s queue=%t bootstrap=%t sent=%d ack=%t follow=%d dropped=%d reason=%q mid=%s",
+		action.Node, cslShort(action.Bytes), action.QueueAttempt, bootstrap, sent, ack, follow, dropped, action.Reason, mid)
 }
 
 // cslBootstrapWanted applies the bootstrap cooldowns to one CSL action. An

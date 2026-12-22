@@ -12,8 +12,11 @@ type Call = (client: Client) => Promise<unknown>;
 const calls: Record<string, Call> = {
 	health: (c) => c.health(),
 	zones: (c) => c.zones(),
+	roomOrder: (c) => c.roomOrder(),
+	setRoomOrder: (c) => c.setRoomOrder([8, 3]),
 	nodes: (c) => c.nodes(),
 	home: (c) => c.home(),
+	bridgeFirmware: (c) => c.bridgeFirmware(),
 	boiler: (c) => c.boiler(),
 	circuits: (c) => c.circuits(),
 	schedule: (c) => c.schedule(3),
@@ -51,6 +54,7 @@ const calls: Record<string, Call> = {
 	installDevices: (c) => c.installDevices(),
 	createDevice: (c) => c.createDevice({ eui: '0102030405060708', kind: 'valve', label: 'bath' }),
 	claimZone: (c) => c.claimZone('0201', null),
+	interfaceModule: (c) => c.interfaceModule('0201'),
 	removal: (c) => c.removal('0201'),
 	deleteDevice: (c) => c.deleteDevice('0201', true),
 	installZones: (c) => c.installZones(),
@@ -81,6 +85,8 @@ const calls: Record<string, Call> = {
 const ALLOWED = [
 	'GET /api/health',
 	'GET /api/zones',
+	'GET /api/room-order',
+	'PUT /api/room-order',
 	'GET /api/nodes',
 	'GET /api/home',
 	'GET /api/boiler',
@@ -116,12 +122,14 @@ const ALLOWED = [
 	'GET /api/nodes/{id}/dbg/stats',
 	'POST /api/nodes/{id}/dbg/stats',
 	'PUT /api/install/devices/{ref}/label',
+	'GET /api/bridge/firmware',
 	'GET /api/install',
 	'PUT /api/install/timezone',
 	'PUT /api/install/boiler',
 	'GET /api/install/devices',
 	'POST /api/install/devices',
 	'PUT /api/install/devices/{ref}/zone',
+	'GET /api/install/devices/{ref}/interface_module',
 	'GET /api/install/devices/{ref}/removal',
 	'DELETE /api/install/devices/{ref}',
 	'GET /api/install/zones',
@@ -145,9 +153,10 @@ const ALLOWED = [
 
 // What stays behind the token under ingress, whatever the client does: the identity of the network,
 // the network key, a pairing with a key of the caller, calibration, firmware, the debug routes that
-// read raw memory or raw answers, the export and the import of the state, and the receiver
-// calibration. The daemon serves those last three to a Home Assistant administrator through ingress
-// (internal/daemon/ingress_admin_routes.json), and never as plain ingress pairs.
+// read raw memory or raw answers, the export and the import of the state, the receiver
+// calibration, and the interface module id of a wall thermostat. The daemon serves those last four
+// to a Home Assistant administrator through ingress (internal/daemon/ingress_admin_routes.json), and
+// never as plain ingress pairs.
 const TOKEN_ONLY = [
 	'PATCH /api/install',
 	'PUT /api/install/network_key',
@@ -157,12 +166,22 @@ const TOKEN_ONLY = [
 	'POST /api/nodes/0201/calibrate',
 	'POST /api/nodes/0201/fw',
 	'POST /api/nodes/0201/config',
+	'POST /api/nodes/0201/config/resend',
 	'GET /api/nodes/0201/dbg/mem',
 	'GET /api/nodes/0201/resource',
 	'GET /api/debug/rx',
 	'POST /api/debug/decrypt',
 	'GET /api/state/export',
-	'POST /api/state/import'
+	'POST /api/state/import',
+	'POST /api/bridge/firmware',
+	'GET /api/bridge/firmware/image',
+	'POST /api/bridge/link',
+	'PUT /api/install/devices/0201/interface_module',
+	'POST /api/install/import/login',
+	'GET /api/install/import/login',
+	'DELETE /api/install/import/login',
+	'POST /api/install/import/read',
+	'POST /api/install/import'
 ];
 
 /** The daemon matches a segment in braces against one non-empty segment. */

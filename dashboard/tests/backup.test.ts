@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError, recalibrate } from '../src/lib/api.ts';
-import { exportState, fileName, importState, refusal, waitForRestart } from '../src/lib/backup.ts';
+import { ApiError, linkBridge, recalibrate, setInterfaceModule, updateBridge } from '../src/lib/api.ts';
+import { cloudLogin, endCloudLogin, importCloudRooms, readCloudHome, startCloudLogin } from '../src/lib/cloudimport.ts';
+import { bridgeImage, exportState, fileName, importState, refusal, waitForRestart } from '../src/lib/backup.ts';
 import adminRoutes from '../../internal/daemon/ingress_admin_routes.json';
 import routes from '../../internal/daemon/ingress_routes.json';
 
@@ -82,8 +83,31 @@ describe('the backup calls', () => {
 		await exportState({ base: 'http://daemon/', fetch: fetchStub });
 		await importState(new Blob(['x']), { base: 'http://daemon/', fetch: fetchStub });
 		await recalibrate({ base: 'http://daemon/', fetch: fetchStub });
-		expect(seen.sort()).toEqual([...adminRoutes].sort());
-		expect(adminRoutes).toEqual(['GET /api/state/export', 'POST /api/state/import', 'POST /api/radio/calibrate']);
+		await updateBridge({ base: 'http://daemon/', fetch: fetchStub });
+		await bridgeImage({ base: 'http://daemon/', fetch: fetchStub });
+		await linkBridge({ address: '192.0.2.10', key: '00' }, { base: 'http://daemon/', fetch: fetchStub });
+		await setInterfaceModule('entry', 80, { base: 'http://daemon/', fetch: fetchStub });
+		const options = { base: 'http://daemon/', fetch: fetchStub };
+		await startCloudLogin(options);
+		await cloudLogin(options);
+		await endCloudLogin(options);
+		await readCloudHome(5, options);
+		await importCloudRooms({ timezone: '', zones: [] }, options);
+		expect(seen.map((pair) => pair.replace('/devices/entry/', '/devices/{ref}/')).sort()).toEqual([...adminRoutes].sort());
+		expect(adminRoutes).toEqual([
+			'GET /api/state/export',
+			'POST /api/state/import',
+			'POST /api/radio/calibrate',
+			'POST /api/bridge/firmware',
+			'GET /api/bridge/firmware/image',
+			'POST /api/bridge/link',
+			'PUT /api/install/devices/{ref}/interface_module',
+			'POST /api/install/import/login',
+			'GET /api/install/import/login',
+			'DELETE /api/install/import/login',
+			'POST /api/install/import/read',
+			'POST /api/install/import'
+		]);
 		expect(routes.filter((r) => adminRoutes.includes(r) || r.includes('/api/state'))).toEqual([]);
 	});
 

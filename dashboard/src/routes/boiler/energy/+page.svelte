@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { onMount } from 'svelte';
 	import { act, errorText } from '#lib/actions.ts';
 	import {
 		ADVICE_WINDOWS,
@@ -10,6 +11,7 @@
 		adviceLink,
 		adviceParams,
 		confidenceTone,
+		energyBack,
 		rangeText,
 		splitRows,
 		type AdviceWindow
@@ -18,13 +20,16 @@
 	import { data } from '#lib/data.svelte.ts';
 	import { cost, localDay, monthBars, shiftMonth, total, yearBars, type Bar } from '#lib/history.ts';
 	import { fmt, t, type Key } from '#lib/i18n.svelte.ts';
+	import { install } from '#lib/install.svelte.ts';
 	import { prefs } from '#lib/prefs.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { api } from '#lib/session.ts';
 	import type { Advice, EnergyHistory, HistoryAdvice, HistoryInfo } from '#lib/types.ts';
 
 	const CURRENCIES = ['EUR', 'CHF', 'GBP', 'USD', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'HUF', 'RON'];
-	const thisMonth = localDay(new Date()).slice(0, 7);
+	// The daemon counts the days in the time zone of the programs, which the browser may not share.
+	// The last day of its default answer is its today.
+	let thisMonth = $state(localDay(new Date()).slice(0, 7));
 
 	let info = $state<HistoryInfo | null>(null);
 	let energy = $state<EnergyHistory | null>(null);
@@ -32,7 +37,8 @@
 	let loading = $state(true);
 	let busy = $state(false);
 	let view = $state<'days' | 'months'>('days');
-	let month = $state(thisMonth);
+	let month = $state<string | null>(null);
+	const shownMonth = $derived(month ?? thisMonth);
 	let price = $state('');
 	let currency = $state('EUR');
 	let comfort = $state<number | null>(null);
@@ -49,6 +55,7 @@
 		try {
 			info = await api.history();
 			energy = info.enabled ? await api.energyHistory() : null;
+			if (energy) thisMonth = energy.to.slice(0, 7);
 			price = info.fuelPrice === null ? '' : String(info.fuelPrice).replace('.', fmt.decimal());
 			currency = info.currency;
 			comfort = info.comfortMaxC ?? null;
@@ -119,7 +126,7 @@
 	const unit = $derived(energy?.unit ?? 'm3');
 	const firstMonth = $derived(shiftMonth(thisMonth, -((info?.dayMonths ?? 13) - 1)));
 	const bars = $derived<Bar[]>(
-		!energy ? [] : view === 'days' ? monthBars(month, energy.days) : yearBars(thisMonth, info?.dayMonths ?? 13, energy.days)
+		!energy ? [] : view === 'days' ? monthBars(shownMonth, energy.days) : yearBars(thisMonth, info?.dayMonths ?? 13, energy.days)
 	);
 	const items = $derived<BarItem[]>(
 		bars.map((b) => ({
@@ -128,7 +135,7 @@
 			value: b.total?.fuel ?? null
 		}))
 	);
-	const sum = $derived(total(energy ? energy.days.filter((d) => (view === 'days' ? d.day.startsWith(month) : true)) : []));
+	const sum = $derived(total(energy ? energy.days.filter((d) => (view === 'days' ? d.day.startsWith(shownMonth) : true)) : []));
 	const fuelPrice = $derived(energy?.fuelPrice ?? null);
 	const money = (fuel: number) => fmt.money(cost(fuel, fuelPrice), energy?.currency ?? currency);
 	const barName = (b: Bar) => (view === 'days' ? fmt.shortDay(b.key) : fmt.month(b.key));
@@ -161,16 +168,21 @@
 	const shareText = (r: (typeof rows)[number], price: number | null) =>
 		[fmt.fuel(r.fuel, adviceUnit), ...(price === null ? [] : [adviceMoney(r.fuel * price)]), fmt.percent(r.fraction * 100)].join(' · ');
 	const hrefOf = (a: Advice) => {
-		const link = adviceLink(a);
+		const link = adviceLink(a, noBoiler);
 		return link.route === '/rooms/[n]' ? resolve(link.route, link.params) : resolve(link.route);
 	};
 	const costRange = (a: Advice) => (a.cost ? rangeText(a.cost, adviceMoney) : null);
 
-	const fuelOff = $derived(data.boiler?.energy.gas.reason ?? null);
+	const noBoiler = $derived(install.info?.no_boiler ?? false);
+	const back = $derived(energyBack(noBoiler));
+	// No boiler, no fuel counter: the warning would send the person to a setup that does not apply.
+	const fuelOff = $derived(noBoiler ? null : (data.boiler?.energy.gas.reason ?? null));
+
+	onMount(() => void install.load());
 </script>
 
 <section class="page">
-	<a class="section-link" href={resolve('/boiler')}><Icon name="back" size={16} />{t('boiler.title')}</a>
+	<a class="section-link" href={resolve(back.route)}><Icon name="back" size={16} />{t(back.label)}</a>
 	<div class="page-head titled">
 		<h1>{t('energy.title')}</h1>
 	</div>
@@ -203,11 +215,11 @@
 			</fieldset>
 			{#if view === 'days'}
 				<div class="month-nav">
-					<button class="btn icon" aria-label={t('energy.previous')} disabled={month <= firstMonth} onclick={() => (month = shiftMonth(month, -1))}>
+					<button class="btn icon" aria-label={t('energy.previous')} disabled={shownMonth <= firstMonth} onclick={() => (month = shiftMonth(shownMonth, -1))}>
 						<Icon name="back" size={20} />
 					</button>
-					<p class="period">{fmt.month(month)}</p>
-					<button class="btn icon next" aria-label={t('energy.next')} disabled={month >= thisMonth} onclick={() => (month = shiftMonth(month, 1))}>
+					<p class="period">{fmt.month(shownMonth)}</p>
+					<button class="btn icon next" aria-label={t('energy.next')} disabled={shownMonth >= thisMonth} onclick={() => (month = shiftMonth(shownMonth, 1))}>
 						<Icon name="back" size={20} />
 					</button>
 				</div>
@@ -230,7 +242,7 @@
 			<p class="chart-title">{t('energy.chartTitle', { unit: fmt.fuelUnit(unit) })}</p>
 			<BarChart
 				bars={items}
-				label={view === 'days' ? t('energy.chartDays', { month: fmt.month(month) }) : t('energy.chartMonths')}
+				label={view === 'days' ? t('energy.chartDays', { month: fmt.month(shownMonth) }) : t('energy.chartMonths')}
 				format={(v) => fmt.number(v, v > 0 && v < 10 ? 1 : 0)}
 				{describe}
 				hint={sum.days === 0 ? t('energy.empty') : t('report.hint')}

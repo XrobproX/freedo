@@ -41,13 +41,24 @@ func windowInstall(t *testing.T, edit func(*tado.Install)) *tado.Install {
 // optional store, and returns it with its API base URL.
 func newWindowDaemon(t *testing.T, in *tado.Install, clock *testClock, store *stateStore) (*daemon, string) {
 	t.Helper()
+	return newWindowDaemonOn(t, in, clock, store, true, nil)
+}
+
+// newWindowDaemonOn is newWindowDaemon with the dry-run flag, and an edit of
+// the engine configuration. A daemon that is not a dry-run has transmit
+// allowed, and its mock radio takes no frame.
+func newWindowDaemonOn(t *testing.T, in *tado.Install, clock *testClock, store *stateStore, dryRun bool, edit func(*tado.EmuConfig)) (*daemon, string) {
+	t.Helper()
 	cfg := in.EmuConfig()
 	cfg.Now = clock.now
+	if edit != nil {
+		edit(&cfg)
+	}
 	emu := tado.NewEmu(cfg, tado.NewUnhandledLogger(io.Discard))
 	if err := restoreDesiredState(store, emu); err != nil {
 		t.Fatal(err)
 	}
-	d := newDaemon(in, emu, radio.NewMock(nil), true, "mock")
+	d := newDaemon(in, emu, radio.NewMock(nil), dryRun, "mock")
 	d.retryNow = clock.now
 	d.state = store
 	if err := d.restorePresets(context.Background(), emu); err != nil {
@@ -63,6 +74,10 @@ func newWindowDaemon(t *testing.T, in *tado.Install, clock *testClock, store *st
 	t.Cleanup(func() {
 		srv.Close()
 		cancel()
+		// The engine tickers read time.Local when they fire. A test that
+		// swaps the host zone restores it in a later cleanup, so the engine
+		// must be gone by then.
+		<-d.done
 	})
 	return d, srv.URL
 }
@@ -737,9 +752,10 @@ func TestWindowWriterOfflineWritesEveryMember(t *testing.T) {
 	wantNoWrites(t, "the close on the relayed member", d, b)
 }
 
-// TestWindowNoWriterWritesEveryMember: a zone of two members that elects no
-// demand reporter has no writer, so every member takes the window write.
-func TestWindowNoWriterWritesEveryMember(t *testing.T) {
+// TestWindowNoDeclaredReporterWritesTheDefaultElected: a zone of two members
+// that declares no demand reporter writes the window to its default elected
+// device alone.
+func TestWindowNoDeclaredReporterWritesTheDefaultElected(t *testing.T) {
 	in := windowInstall(t, func(in *tado.Install) {
 		for i := range in.Zones {
 			if in.Zones[i].Number == 5 {
@@ -749,14 +765,15 @@ func TestWindowNoWriterWritesEveryMember(t *testing.T) {
 	})
 	clock := newTestClock(windowStart)
 	d, url := newWindowDaemon(t, in, clock, nil)
-	a, b := wireOf(t, in, "VA1000000006"), wireOf(t, in, "VA1000000001")
+	elected, other := wireOf(t, in, "VA1000000001"), wireOf(t, in, "VA1000000006")
 	seedBlock(t, d, in, "VA1000000006", 5)
 	seedBlock(t, d, in, "VA1000000001", 5)
 
 	if _, code := postWindow(t, url, 5, true); code != http.StatusOK {
 		t.Fatalf("open: code=%d", code)
 	}
-	wantWindowWrites(t, "the open with no writer", d, in, "01", a, b)
+	wantWindowWrites(t, "the open with no declared reporter", d, in, "01", elected)
+	wantNoWrites(t, "the open on the other member", d, other)
 }
 
 // TestWindowGivesUpAndConverges: a member that never becomes writable is

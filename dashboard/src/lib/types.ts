@@ -2,7 +2,21 @@
 
 export type EndRule = 'manual' | 'timer' | 'until_next' | 'until_auto_change';
 export type ZoneKind = 'heating' | 'hotwater';
-export type DeviceKind = 'valve' | 'thermostat' | 'bridge';
+export type DeviceKind = 'valve' | 'thermostat' | 'sensor' | 'bridge';
+
+/** The interface module id of a wall thermostat. Module and source are null while it has none. The PUT answers with this alone. */
+export interface InterfaceModuleState {
+	module: number | null;
+	family: string;
+	source: string | null;
+	/** An operator cleared the id: module is null on purpose. */
+	cleared?: boolean;
+}
+
+/** The GET adds the ids the daemon accepts, by id. */
+export interface InterfaceModule extends InterfaceModuleState {
+	known: { module: number; family: string }[];
+}
 
 export interface TimeZoneInfo {
 	name: string;
@@ -27,6 +41,8 @@ export interface HealthDevice {
 	offline: boolean;
 	lastSeen: string | null;
 	fallbackMode: number;
+	/** The radio frames to the device and their acknowledgements in the window. An older daemon sends none. */
+	link?: { windowSec: number; tx: number; txAcked: number; weak: boolean };
 }
 
 export interface ZoneFallback {
@@ -42,6 +58,20 @@ export interface Calibration {
 	state: 'stored' | 'measuring' | 'measured';
 	readings?: number;
 	want?: number;
+}
+
+/** A device that raises at least one alert. The boiler fault carries its codes on the heat source. */
+export interface HealthAlert {
+	device: string;
+	short: string;
+	label: string;
+	alerts: string[];
+	/** With heatDemandLost: the numbers of the rooms whose heat demand the thermostat no longer observes. */
+	zones?: number[];
+	/** With boilerFault: the OEM fault codes of the boiler. Empty for a fault with no code. */
+	faultCodes?: number[];
+	/** With boilerFault: the OEM diagnostic code, null when the report holds none. */
+	diagnosticCode?: number | null;
 }
 
 export interface Health {
@@ -78,7 +108,7 @@ export interface Health {
 	};
 	queue: { pending: number; awaitingCSL: number; flowPending: number; zoneProxies: number };
 	devices: HealthDevice[];
-	alerts: { device: string; short: string; label: string; alerts: string[] }[];
+	alerts: HealthAlert[];
 	zoneFallback: ZoneFallback[];
 	timezone?: TimeZoneInfo;
 	interfaceModuleUnknown?: string[];
@@ -299,9 +329,16 @@ export interface Boiler {
 	FaultCodes: number[] | null;
 	/** The OEM diagnostic code of that report, null when it holds none. It is no fault. */
 	DiagnosticCode: number | null;
+	/** True while a circuit demands heat and the boiler data did not change for 70 minutes. */
+	DataStale: boolean;
+	/** The time of the last boiler report, RFC 3339. Null before a report. An older daemon sends none. */
+	ReportAt?: string | null;
+	/** The time of the last report of the circuit demand, RFC 3339. Null before a report. */
+	CircuitDemandAt?: string | null;
 	flowLimit: {
 		defaultC: number | null;
-		outdoor: { tempC: number; ageSec: number; stale: boolean } | null;
+		/** meanC: the 24 hour mean that the default curve follows. An older daemon sends none. */
+		outdoor: { tempC: number; meanC?: number | null; ageSec: number; stale: boolean } | null;
 		circuits: FlowCircuit[];
 	};
 	energy: EnergyEstimate;
@@ -448,6 +485,10 @@ export interface InstallZone {
 	circuit: number | null;
 	reporter: string | null;
 	measuring_device: string | null;
+	/** The device that holds the elected role of a device-owned heating zone, null when none does. */
+	elected: string | null;
+	/** Whether the installation declares the elected device or freedo chose it. */
+	elected_source: 'declared' | 'default' | null;
 	open_window_detection: boolean;
 	open_window_duration_sec: number;
 	early_start: boolean;
@@ -554,6 +595,32 @@ export interface PairWindow {
 }
 
 /** GET /api/history: the switch of the statistics, what they hold and the fuel price. */
+/** The firmware of the radio bridge (GET /api/bridge/firmware). */
+export interface BridgeFirmware {
+	/** The build that runs on the bridge, null while no radio runs. */
+	installed: string | null;
+	/** The build that comes with freedo, null without one. */
+	available: string | null;
+	/** The two differ and the bridge can take the update now. */
+	update: boolean;
+	/** The available build is a later version than the installed one. */
+	newer: boolean;
+	/** The board on the serial port has no usable firmware, and freedo can write it over USB. */
+	install: boolean;
+	/** The serial port of the bridge, null on a network link and without a radio. */
+	port: string | null;
+	/** The browser can write the firmware to a board at its own USB port. */
+	web_flash: boolean;
+	/** freedo can move to the Wi-Fi link of a bridge by itself, because it runs as the add-on. */
+	link: boolean;
+	/** running during an update, done or failed after the last one. */
+	state: 'idle' | 'running' | 'done' | 'failed';
+	percent?: number;
+	error?: string;
+	/** The add-on has the Wi-Fi link in its options, but it did not restart by itself. */
+	restart_addon?: boolean;
+}
+
 export interface HistoryInfo {
 	/** False without a state database: the statistics need one. */
 	available: boolean;

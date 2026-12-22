@@ -70,8 +70,11 @@ var tadoRegs = []struct{ addr, val byte }{
 	{MCSM0, 0x08},   // manual calibration only, no autocal on RX entry (Tado firmware value)
 	{FOCCFG, 0x16},
 	{BSCFG, 0x6C},
-	{AGCCTRL2, 0x43},
-	{AGCCTRL1, 0x40},
+	// The Tado firmware loads 0x43 and 0x40. MAGN_TARGET 7 keeps weak frames intact
+	// through the SPI reads of the RX FIFO that the bridge does while a frame arrives.
+	// The carrier sense point follows MAGN_TARGET, so CARRIER_SENSE_ABS_THR takes 7 dB back.
+	{AGCCTRL2, 0x47},
+	{AGCCTRL1, 0x49},
 	{AGCCTRL0, 0x91},
 	{FREND1, 0x56},
 	{FREND0, 0x10},
@@ -144,6 +147,8 @@ type configureSteps struct {
 	airtime *[AirtimeBuckets]uint16
 	budget  *uint32
 	lbt     *LBT
+	// badFrames asks for the records of bad-CRC frames.
+	badFrames bool
 }
 
 // WithAirtime loads the airtime buckets into the firmware, after the register
@@ -166,6 +171,14 @@ func WithAirtimeBudget(ms uint32) ConfigureOption {
 // place, so the host sends its own setting at every start.
 func WithLBT(l LBT) ConfigureOption {
 	return func(c *configureSteps) { c.lbt = &l }
+}
+
+// WithBadFrameReports turns on the bad-CRC frame records of the firmware, after the
+// register load and before the airtime load. Without it Configure sends nothing
+// about them, and the firmware has them off after its reset. A firmware without
+// the command is not an error.
+func WithBadFrameReports() ConfigureOption {
+	return func(c *configureSteps) { c.badFrames = true }
 }
 
 // Configure resets the chip, loads the Tado PHY registers, and calibrates. It
@@ -202,6 +215,11 @@ func (b *Bridge) Configure(opts ...ConfigureOption) error {
 	b.curFSCTRL0 = TuneDefault
 	if err := b.CalibrateSynth(); err != nil {
 		return fmt.Errorf("configure: %w", err)
+	}
+	if steps.badFrames {
+		if err := b.SetBadFrameReports(true); err != nil && !errors.Is(err, ErrBadFrameReportsUnsupported) {
+			return fmt.Errorf("configure: bad frame reports: %w", err)
+		}
 	}
 	if steps.airtime != nil || steps.budget != nil {
 		var buckets [AirtimeBuckets]uint16
@@ -257,7 +275,8 @@ func (b *Bridge) configured(req func(byte, []byte, replyCheck) (byte, []byte, er
 	return d[1] == iocfg0Tado, nil
 }
 
-// PartVersion returns PARTNUM and VERSION (VERSION 0x04/0x14 = a live CC1101).
+// PartVersion returns PARTNUM and VERSION (VERSION 0x04/0x14 = a live CC1101, 0x12 = an
+// SX1276 behind the CC1101 registers of the firmware).
 func (b *Bridge) PartVersion() (part, ver byte, err error) {
 	if part, err = b.ReadStatus(PARTNUM); err != nil {
 		return
@@ -673,6 +692,17 @@ type RxFrame struct {
 	CRCOK      bool
 	FreqEst    int  // residual carrier offset (FREQEST) in FSCTRL0 units, signed
 	HasFreqEst bool // false when the receive path reports no FREQEST
+	// WireLen is the length byte of a frame that the bridge reports by its first
+	// bytes only. It is 0 when Payload is the whole frame.
+	WireLen int
+}
+
+// rssiDBm converts the RSSI status byte of the CC1101 to dBm (datasheet table 31).
+func rssiDBm(raw byte) float64 {
+	if raw >= 128 {
+		return (float64(raw)-256)/2 - 74
+	}
+	return float64(raw)/2 - 74
 }
 
 // parseRxBlob turns a raw on-chip blob ([length][payload][rssi][lqi/crc]) into an
@@ -689,13 +719,9 @@ func parseRxBlob(data []byte) *RxFrame {
 	}
 	rssiRaw := data[1+length]
 	lqiCRC := data[1+length+1]
-	rssi := float64(rssiRaw)/2 - 74
-	if rssiRaw >= 128 {
-		rssi = (float64(rssiRaw)-256)/2 - 74
-	}
 	frame := &RxFrame{
 		Payload: append([]byte{}, data[1:1+length]...),
-		RSSIdBm: rssi,
+		RSSIdBm: rssiDBm(rssiRaw),
 		LQI:     lqiCRC & 0x7F,
 		CRCOK:   lqiCRC&0x80 != 0,
 	}

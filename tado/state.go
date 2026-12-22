@@ -53,7 +53,8 @@ type ValveView struct {
 	SessionAdopted    bool  `json:"SessionAdopted"`
 	SessionIssuedUnix int64 `json:"SessionIssuedUnix"`
 	// LowBattery follows the installation's low battery voltage with a
-	// hysteresis of BatteryHysteresisCellMV. Fault, Faults, DeviceWarnings,
+	// hysteresis of BatteryHysteresisCellMV, and the valve state codes of a low
+	// voltage under motor load (motorLowVoltage). Fault, Faults, DeviceWarnings,
 	// CommsWarnings and Offline come from the daemon: the engine leaves them
 	// false and null. The three lists hold the names DecodeFaultWord gives
 	// for FaultWord, null with none, and Fault says that Faults holds one.
@@ -100,6 +101,12 @@ type BoilerView struct {
 	// follow whichever zone leads and are not the wall thermostat's own readings.
 	LeadZoneTempC   float64 `json:"LeadZoneTempC"`
 	LeadZoneTargetC float64 `json:"LeadZoneTargetC"`
+	// ReportAt is when the last hvac/mon report of the node in SourceShort
+	// arrived, with a new value or not. CircuitDemandAt is when the last report
+	// with tag 4080 arrived, from the node that gives CircuitDemandPct. Both are
+	// UTC to the second, and null before a first report.
+	ReportAt        *time.Time `json:"ReportAt"`
+	CircuitDemandAt *time.Time `json:"CircuitDemandAt"`
 
 	ReturnC          *float64 `json:"ReturnC"`
 	OutsideC         *float64 `json:"OutsideC"`
@@ -332,7 +339,7 @@ func (e *EmuState) valveView(ns *NodeState) ValveView {
 		opts, kind := e.batteryModel(ns.Short)
 		v.BatteryPct = opts.BatteryPct(kind, level)
 	}
-	v.LowBattery = ns.lowBattery
+	v.LowBattery = ns.lowBattery || ns.motorLowVoltage
 	if !ns.LastSeen.IsZero() {
 		v.LastSeenUnix = ns.LastSeen.Unix()
 	}
@@ -376,6 +383,7 @@ func (e *EmuState) fillBoiler(b *BoilerView, ns *NodeState) {
 		switch tag {
 		case "4080":
 			b.CircuitDemandPct = rawInt(val)
+			b.CircuitDemandAt = stamp(ns.circuitDemandAt)
 		case "2090":
 			b.HeatActive = be(val) != 0
 		case "4000":
@@ -421,8 +429,18 @@ func (e *EmuState) fillBoiler(b *BoilerView, ns *NodeState) {
 	if present {
 		b.Present = true
 		b.SourceShort = ns.Short
+		b.ReportAt = stamp(ns.hvacMonAt)
 	}
 	b.deriveLegacy()
+}
+
+// stamp returns at in UTC to the second, nil for the zero time.
+func stamp(at time.Time) *time.Time {
+	if at.IsZero() {
+		return nil
+	}
+	at = at.UTC().Truncate(time.Second)
+	return &at
 }
 
 func (b *BoilerView) setAttr(res, name string, v *float64) {
@@ -498,7 +516,7 @@ var hvacResources = map[string]bool{
 func (ns *NodeState) noteHVAC(tlvs []TLV, uri string, at time.Time) {
 	path, _, _ := strings.Cut(uri, "?")
 	res := normalizeResource(path)
-	if res == resHVACMon {
+	if isHVACMon(uri) {
 		ns.hvacMonAt = at
 	}
 	var unsupported []string
