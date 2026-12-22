@@ -16,12 +16,16 @@ In the test dashboard, open Rooms and devices and expand the RU02. Enable
 the experimental notification only for the chosen RU02, then change the room
 setpoint manually and observe the display and normal heating behavior. The
 switch shows the configuration freedo serves, not a confirmation from the
-device. If it is unavailable, the thermostat configuration and its interface
-module ID must first be known and not cleared. Do not set or change an interface
-module ID solely to enable this test.
-The config re-read and firmware behavior may affect heating, especially with a
-boiler connection; stop the test if anything behaves unexpectedly. Disable the
-switch before rolling back and allow the device to re-read the configuration.
+device. It is available only when the installation declares no boiler, the
+thermostat's interface module is explicitly cleared, and it belongs to a room.
+Do not change an interface module ID solely to enable this test. Setting an
+interface ID resets the served notification value and requests a re-read.
+Disabling the no-boiler setting also resets it while a safe refresh is possible;
+if the thermostat has no room, its existing document is held instead. A re-read
+request does not confirm the device applied the configuration.
+The config re-read and firmware behavior may affect room control; stop the test
+if anything behaves unexpectedly. Disable the switch before rolling back and
+allow the device to re-read the configuration.
 
 To return, stop the test add-on and start the original. The add-ons have separate
 databases, so changes made during the test do not appear in the original unless
