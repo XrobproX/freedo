@@ -36,5 +36,6 @@ refused by an older version. See the upstream
 The `Build RU02 test add-on` workflow builds the experiment branch and publishes
 the image. Its version input must match `version` in `config.yaml`. Make the
 GitHub Container Registry package public before installing the add-on. For each
-new image, use a new version and update `config.yaml`; do not overwrite a version
-that Home Assistant has already installed.
+new image, increment the numeric base version and update `config.yaml`; Home
+Assistant may not recognize a change to the `ru02test` suffix alone as newer.
+Do not overwrite a version that Home Assistant has already installed.
