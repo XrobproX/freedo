@@ -1,0 +1,45 @@
+name: Build RU02 test add-on
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Image version (must match freedo-ru02-test/config.yaml)
+        required: true
+        default: "0.12.1-ru02test.1"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$VERSION" in
+            ''|*[!a-zA-Z0-9._-]*|[-.]*) echo "Invalid image version" >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: experiment/ru02-dazzle
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          target: addon
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/xrobprox/freedo-ru02-test:${{ inputs.version }}
+          build-args: |
+            VERSION=${{ inputs.version }}
