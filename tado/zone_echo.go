@@ -103,8 +103,9 @@ func (e *EmuState) noteZoneWrite(zone int, before map[string][]byte) {
 // staleVerdict is the verdict on one z/s report. stale means the report shows a
 // block that a delivered write replaced inside staleEchoWindow: the zone does
 // not cache it. member means the reporter is a member that is not the zone
-// owner and did not confirm the newest block: freedo does not relay the report
-// either, answers it and restates the newest block to the reporter.
+// owner, and it did not confirm the newest block or sent the report to the
+// coordinator (latePush): freedo does not relay the report either, answers it
+// and restates the newest block to the reporter.
 type staleVerdict struct {
 	stale, member bool
 	at            time.Time
@@ -116,10 +117,12 @@ type staleVerdict struct {
 // resolvable owner, is stale when it shows a replaced block. The owner pass can
 // send an old body after the owner took the new one, and a wheel change on the
 // owner sends the overlay PUT first, which drops the record. A report from
-// another member is stale only when that member did not confirm the newest
-// block (heldNewest): a member that did confirm it and then reports a replaced
-// block changed the zone itself. A retransmission keeps the verdict of the first
-// copy of its source and MID.
+// another member to the coordinator is stale (latePush): the member sends its own
+// change to the zone owner first, and that report drops the record. A report to
+// a peer is stale only when the member did not confirm the newest block
+// (heldNewest): a member that did confirm it and then reports a replaced block
+// to the owner changed the zone itself. A retransmission keeps the verdict of
+// the first copy of its source and MID.
 func (e *EmuState) staleZoneEcho(m *CoAPMessage, src []byte) staleVerdict {
 	zone, ok := zoneQuery(m.Query)
 	if !ok || m.Code != "0.03" || normalizeResource(m.Path) != "z/s" {
@@ -133,7 +136,7 @@ func (e *EmuState) staleZoneEcho(m *CoAPMessage, src []byte) staleVerdict {
 	v := staleVerdict{at: now, stale: e.replacedBlockReport(zone, m.Payload, now)}
 	if v.stale {
 		if !e.isZoneOwner(zone, src) {
-			v.member = !e.heldNewest(src, zone)
+			v.member = e.latePush(m, zone) || !e.heldNewest(src, zone)
 			v.stale = v.member
 		}
 	}
@@ -144,6 +147,18 @@ func (e *EmuState) staleZoneEcho(m *CoAPMessage, src []byte) staleVerdict {
 	}
 	e.staleVerdicts[key] = v
 	return v
+}
+
+// latePush reports whether a member report m of a replaced block names the
+// coordinator in a zone that a device owns: such a report is a late copy, since
+// a change reaches the owner first. A header with no IID takes it from the link
+// layer, and every device sends its frames to the coordinator. In a zone the
+// coordinator owns the member sends its change to the coordinator itself.
+func (e *EmuState) latePush(m *CoAPMessage, zone int) bool {
+	if e.inst != nil && e.inst.Options.CoordinatorOwns(zone) {
+		return false
+	}
+	return m.Dst.IID == nil || bytes.Equal(m.Dst.IID, modifiedEUI64(e.selfEUI))
 }
 
 // isZoneOwner reports whether src owns zone for the stale rule: it sends the
