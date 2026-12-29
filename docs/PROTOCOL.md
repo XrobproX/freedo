@@ -1514,10 +1514,13 @@ Stale reports:
   change and the earlier ones replaced less than 8 minutes ago. A delivered write, a device
   overlay and an overlay end are changes of this kind.
 - A `PUT z/s?lid=N` report of a block that a write replaced inside 8 minutes is stale when
-  its sender is the zone owner, or when the sender is a member that does not hold the newest
-  written block. The window is longer than the 465 s of the longest path above.
-- A member that holds the newest block and then reports a replaced block changed the zone
-  itself. freedo relays the report and takes it as it takes any other change.
+  its sender is the zone owner, when the sender is a member that does not hold the newest
+  written block, or when a member of a zone with a device owner sends it to the coordinator.
+  A member sends its own change to `63a0` first, so a replaced block that reaches the
+  coordinator alone is a late copy. Its fan-out would revert the owner. The window is longer
+  than the 465 s of the longest path above.
+- A member that holds the newest block and then reports a replaced block to the owner changed
+  the zone itself. freedo relays the report and takes it as it takes any other change.
 - A stale report of a member is not cached, not relayed and not fanned out. freedo answers
   `2.04` and queues the newest block to the member as a normal coordinator `z/s` write, so
   the device that holds the old block takes the new one. A write of the zone block that
@@ -1541,11 +1544,11 @@ Known gaps of the rule:
 
 - The `2.04` of a member is lost: until a later copy of the write is answered, a wheel change
   back to the old block counts as stale.
-- Every earlier copy of an old MID is lost and a late copy arrives after the member confirmed
-  the newest block: freedo takes the old block as a change.
+- Every earlier copy of an old MID to the owner is lost and a late copy arrives after the member
+  confirmed the newest block: freedo takes the old block as a change.
 - For a `lid=` push the record changes a short time after the `2.04` (inferred). A report of
-  the old block inside that window comes from a member that freedo holds at the newest block:
-  freedo takes it as a change.
+  the old block to the owner inside that window comes from a member that freedo holds at the
+  newest block: freedo takes it as a change.
 - A change that the device makes alone (the `62a0` default block, a timer) counts as a local
   change.
 
