@@ -2463,6 +2463,13 @@ The bridge relay adds exactly 1 byte to the frame: the in-line hop limit, becaus
 datagram can no longer compress 63 into the IPHC HLIM field. The relay latency is 0.15 to
 2.7 s, which the 1 s CSL period bounds.
 
+freedo also sends a relay at once, on the sample anchor that the bridge holds for the target, and
+never with a train of one period. When the bridge has no anchor, or 4 tries get no Enhanced ACK,
+the relay stays queued and goes out at the next exchange with the target, where a train is allowed.
+A copy that the sender retransmits starts the immediate attempts of a waiting relay again. A relay
+behind another downlink of the target goes out when that one ends. Tested with synthetic
+frames only (`TestZoneRelayDispatchedAtOnce`), not on a plant.
+
 Heat demand chain, detail:
 
 - A valve publishes `40a0` on two paths. One is `PUT h/<home>/z/N/act` with `40a0` alone.
