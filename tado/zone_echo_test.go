@@ -168,7 +168,7 @@ func TestStaleVerdictKeepsForRetransmission(t *testing.T) {
 	r.write()
 	m := &CoAPMessage{
 		Code: "0.03", Path: "z/s", Query: "lid=5", MID: 0x7401,
-		Payload: echoBlock(0x02, 2460),
+		Payload: echoBlock(0x02, 2460), Dst: IPHCAddr{IID: modifiedEUI64(r.owner)},
 	}
 	if !r.e.staleZoneEcho(m, r.member).member {
 		t.Fatal("the first copy is not stale")
@@ -357,5 +357,48 @@ func TestStaleRewriteInFlightYieldsToDeviceOverlay(t *testing.T) {
 				t.Error("the ACK of the old rewrite dropped the held device overlay")
 			}
 		})
+	}
+}
+
+// TestLateMemberPushToCoordinatorIsStale: a member sends its own change to the
+// zone owner first and to the coordinator after it. So a replaced block that it
+// sends to the coordinator alone is a late copy, also when the member confirmed
+// the newest block: the zone keeps the newest block and the owner, which takes
+// a lid= push as a local change, does not get the old one.
+func TestLateMemberPushToCoordinatorIsStale(t *testing.T) {
+	r := newEchoRig(t, nil)
+	r.write()
+	r.e.holdBlock(r.member, 5, heatingTagsOf(parseTLVList(echoBlock(0x02, 2500))))
+
+	r.now = r.now.Add(time.Minute)
+	actions := r.report(r.member, BridgeEUI, 0x7601, echoBlock(0x02, 2460))
+	if got := r.setpoint(); got != 25 {
+		t.Errorf("zone setpoint = %.2f, want 25.00", got)
+	}
+	if !r.answered(actions, 0x7601) {
+		t.Error("the late push got no answer")
+	}
+	if got := r.e.Pending(kitchenBEUIHex); got != 0 {
+		t.Errorf("the owner holds %d queued frames, want none", got)
+	}
+	r.wantRewrite(r.member, "25.00")
+}
+
+// TestMemberWheelChangeReachesCoordinatorAfterOwner: the member that confirmed
+// the newest block turns its wheel back to the replaced one. Its push to the
+// owner is the change, and the push to the coordinator after it is not stale.
+func TestMemberWheelChangeReachesCoordinatorAfterOwner(t *testing.T) {
+	r := newEchoRig(t, nil)
+	r.write()
+	r.e.holdBlock(r.member, 5, heatingTagsOf(parseTLVList(echoBlock(0x02, 2500))))
+
+	r.now = r.now.Add(time.Minute)
+	r.report(r.member, r.owner, 0x7611, echoBlock(0x02, 2460))
+	r.report(r.member, BridgeEUI, 0x7612, echoBlock(0x02, 2460))
+	if got := r.setpoint(); got != 24.6 {
+		t.Errorf("zone setpoint = %.2f, want the wheel change 24.60", got)
+	}
+	if got := r.e.Pending(kitchenAEUIHex); got != 0 {
+		t.Errorf("the member holds %d queued writes, want none", got)
 	}
 }
