@@ -2,7 +2,7 @@ name: freedo RU02 test
 version: "0.12.5-ru02test.5"
 slug: freedo_ru02_test
 description: Isolated experimental freedo build for RU02 testing
-url: https://github.com/XrobproX/freedo/tree/claude/blissful-sagan-ksr0ov
+url: https://github.com/XrobproX/freedo/tree/feat/change-notification-switch
 image: ghcr.io/xrobprox/freedo-ru02-test
 arch:
   - aarch64
