@@ -1,6 +1,6 @@
 # freedo RU02 test
 
-This add-on runs the image built from the `feat/change-notification-switch` branch of
+This add-on runs the image built from the `fix/notify-every-manual-change` branch of
 XrobproX/freedo. It is separate from the original freedo add-ons.
 The change notification of an RU02 is off by default. The animation ran on one
 RU02 without a boiler. It is not tested with a boiler connected.
