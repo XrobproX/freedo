@@ -1,9 +1,9 @@
 # freedo RU02 test
 
-This add-on runs the image built from the `experiment/ru02-dazzle` branch of
+This add-on runs the image built from the `claude/blissful-sagan-ksr0ov` branch of
 XrobproX/freedo. It is separate from the original freedo add-ons.
-The experimental RU02 notification is off by default and has not been
-confirmed on hardware.
+The change notification of an RU02 is off by default. The animation ran on one
+RU02 without a boiler. It is not tested with a boiler connected.
 
 Before switching, download a backup from the running freedo add-on. The backup
 contains the network key; keep it private. Stop the original add-on and turn off
@@ -12,20 +12,19 @@ and leave Transmit off. Start it, restore the backup, check the installation,
 and only then enable Transmit. Never run two coordinators on the same radio
 network.
 
-In the test dashboard, open Rooms and devices and expand the RU02. Enable
-the experimental notification only for the chosen RU02, then change the room
-setpoint manually and observe the display and normal heating behavior. The
-switch shows the configuration freedo serves, not a confirmation from the
-device. It is available only when the installation declares no boiler, the
-thermostat's interface module is explicitly cleared, and it belongs to a room.
-Do not change an interface module ID solely to enable this test. Setting an
-interface ID resets the served notification value and requests a re-read.
-Disabling the no-boiler setting also resets it while a safe refresh is possible;
-if the thermostat has no room, its existing document is held instead. A re-read
-request does not confirm the device applied the configuration.
-The config re-read and firmware behavior may affect room control; stop the test
-if anything behaves unexpectedly. Disable the switch before rolling back and
-allow the device to re-read the configuration.
+In the test dashboard, open Rooms and devices and expand the device. Turn on
+Change notification, then change the room setpoint and watch the display and the
+heating. On a valve each change of the switch costs one full motor stroke.
+
+The switch of an RU02 shows what freedo serves, not a confirmation from the
+device. It needs a known or cleared interface module ID and a room. Do not
+change an interface module ID only for this test. To confirm that the RU02 took
+the setting, look in the add-on log for its read of `d/<serial>/config` with
+`coap-ack 2.05`. A later `2.03` shows that it still holds the document. Remove
+the serial number before you share a log.
+
+Stop the test if the heating behaves unexpectedly. Turn the switch off and let
+the device read its configuration again before you go back.
 
 To return, stop the test add-on and start the original. The add-ons have separate
 databases, so changes made during the test do not appear in the original unless
@@ -33,7 +32,7 @@ a compatible backup is restored. A backup from a newer database schema may be
 refused by an older version. See the upstream
 [switching and rollback instructions](https://github.com/CappyT/freedo/blob/main/addon-beta/DOCS.md).
 
-The `Build RU02 test add-on` workflow builds the experiment branch and publishes
+The `Build RU02 test add-on` workflow builds this branch and publishes
 the image. Its version input must match `version` in `config.yaml`. Make the
 GitHub Container Registry package public before installing the add-on. For each
 new image, increment the numeric base version and update `config.yaml`; Home
