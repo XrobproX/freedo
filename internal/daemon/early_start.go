@@ -9,11 +9,13 @@ package daemon
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"freedo/tado"
@@ -138,22 +140,35 @@ func nodeReports(e *tado.EmuState) (map[string]bool, map[string]time.Time) {
 	return overlays, seen
 }
 
-func zoneOverlay(inst *tado.Install, zone int, overlays map[string]bool) bool {
+// zoneOverlay reports whether zone runs an overlay. The zone block decides: a
+// member can keep the overlay of an older block in its own cache after the zone
+// returned to its program. The members decide only while the zone block is
+// unknown.
+func zoneOverlay(e *tado.EmuState, inst *tado.Install, zone int, overlays map[string]bool) bool {
+	if block, known := e.ZoneBlock(zone); known {
+		return block.Overlay != overlayAutoMode
+	}
+	return len(overlayMembers(inst, zone, overlays)) > 0
+}
+
+// overlayMembers names the members of zone whose own cache holds an overlay.
+func overlayMembers(inst *tado.Install, zone int, overlays map[string]bool) []string {
 	members, err := inst.ZoneMembers(zone)
 	if err != nil {
-		return false
+		return nil
 	}
+	var out []string
 	for _, m := range members {
 		if overlays[m.Short()] {
-			return true
+			out = append(out, m.Short())
 		}
 	}
-	return false
+	return out
 }
 
 // heatUpBlocker names what keeps zone off its program block, empty when the
 // zone follows it.
-func (d *daemon) heatUpBlocker(inst *tado.Install, zone int, overlays map[string]bool) string {
+func (d *daemon) heatUpBlocker(e *tado.EmuState, inst *tado.Install, zone int, overlays map[string]bool) string {
 	block, known := d.zoneSched[zone]
 	switch {
 	case d.away:
@@ -164,7 +179,7 @@ func (d *daemon) heatUpBlocker(inst *tado.Install, zone int, overlays map[string
 		return "program block off"
 	case d.windows[zone].open():
 		return "open window"
-	case zoneOverlay(inst, zone, overlays):
+	case zoneOverlay(e, inst, zone, overlays):
 		return "overlay"
 	}
 	return ""
@@ -201,6 +216,11 @@ func (d *daemon) observeHeatUps(e *tado.EmuState) {
 	for zone := range d.thermalTarget {
 		if !heating[zone] {
 			delete(d.thermalTarget, zone)
+		}
+	}
+	for zone := range d.heatUpBlock {
+		if !heating[zone] {
+			delete(d.heatUpBlock, zone)
 		}
 	}
 }
@@ -260,9 +280,24 @@ func (d *daemon) forgetRemovedZones(before, in *tado.Install) {
 	d.saveProgramBlocks()
 }
 
+// programRose reports whether the program block of zone is warmer than at the
+// last tick. It keeps the block while a blocker hides the target from the
+// learner, so the log can name what hid a rise.
+func (d *daemon) programRose(zone int) bool {
+	block, known := d.zoneSched[zone]
+	last, had := d.heatUpBlock[zone]
+	if !known {
+		delete(d.heatUpBlock, zone)
+		return false
+	}
+	d.heatUpBlock[zone] = block
+	return had && !block.off && (last.off || block.c > last.c)
+}
+
 func (d *daemon) observeHeatUp(e *tado.EmuState, inst *tado.Install, zone int, now time.Time, overlays map[string]bool) {
-	blocker := d.heatUpBlocker(inst, zone, overlays)
+	blocker := d.heatUpBlocker(e, inst, zone, overlays)
 	target := d.zoneSched[zone].c
+	rose := d.programRose(zone)
 	prev, hadPrev := d.thermalTarget[zone]
 	if blocker == "" {
 		d.thermalTarget[zone] = target
@@ -292,8 +327,26 @@ func (d *daemon) observeHeatUp(e *tado.EmuState, inst *tado.Install, zone int, n
 		}
 		return
 	}
-	if blocker != "" || !hadPrev || target <= prev || !reported || now.Sub(updated) > maxGap ||
-		target-tempC < thermalMinRiseC {
+	if stale := overlayMembers(inst, zone, overlays); rose && blocker == "" && len(stale) > 0 {
+		log.Printf("zone %d follows its program, but the last report of %s holds an overlay", zone, strings.Join(stale, ", "))
+	}
+	skip := ""
+	switch {
+	case blocker != "":
+		skip = blocker
+	case !hadPrev:
+		skip = "no target before the rise"
+	case target <= prev:
+		return
+	case !reported || now.Sub(updated) > maxGap:
+		skip = "no zone report"
+	case target-tempC < thermalMinRiseC:
+		skip = fmt.Sprintf("room at %.2f C, target %.2f C", tempC, target)
+	}
+	if skip != "" {
+		if rose {
+			log.Printf("zone %d heat-up not recorded: %s", zone, skip)
+		}
 		return
 	}
 	d.heating[zone] = &heatEpisode{
@@ -356,7 +409,7 @@ func (d *daemon) finishHeatUp(zone int, ep *heatEpisode, tempC float64, at time.
 func (d *daemon) earlyPlan(e *tado.EmuState, inst *tado.Install, zone int, now time.Time, overlays map[string]bool) (earlyStart, bool) {
 	z, err := inst.ZoneByNumber(zone)
 	if err != nil || z.Kind != tado.ZoneHeating || !inst.Options.EarlyStart(zone) ||
-		d.away || d.windows[zone].open() || zoneOverlay(inst, zone, overlays) {
+		d.away || d.windows[zone].open() || zoneOverlay(e, inst, zone, overlays) {
 		return earlyStart{}, false
 	}
 	minEpisodes := inst.Options.EarlyStartMinEpisodeCount()

@@ -4,9 +4,14 @@ package daemon
 // Reports, programs and clocks are synthetic; zone 3 has one valve.
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"math"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -423,5 +428,81 @@ func TestEarlyStartInstallOptions(t *testing.T) {
 	}
 	if got.Options.EarlyStart(3) || !got.Options.EarlyStart(5) || !got.Options.EarlyStart(10) {
 		t.Errorf("switches after the patch = %v, want 5 and 10", got.Options.EarlyStartZones)
+	}
+}
+
+// heatUpAfterRise runs the program rise of zone at 07:00 with tempC in the room
+// and reports whether the learner and the plant recorder opened an episode. body
+// is the last z/s report of member.
+func heatUpAfterRise(t *testing.T, zone int, owner, member string, tempC float64, body []byte) (heating, plant bool, logged string) {
+	t.Helper()
+	in := windowInstall(t, nil)
+	clock := newTestClock(windowStart)
+	d, url := newWindowDaemon(t, in, clock, nil)
+	var view map[string]any
+	if code := postJSON(t, http.MethodPut, url+"/api/zones/"+strconv.Itoa(zone)+"/schedule", allDayProgram(
+		map[string]any{"minute": 0, "setpoint_c": 17.0},
+		map[string]any{"minute": 420, "setpoint_c": 21.0},
+	), &view); code != http.StatusOK {
+		t.Fatalf("schedule: code=%d %v", code, view)
+	}
+	seedBlock(t, d, in, member, zone, tado.TLV{Tag: "6240", Val: body})
+	if owner != member {
+		seedBlock(t, d, in, owner, zone)
+	}
+	report := func() {
+		centi := int(math.Round(tempC * 100))
+		feed(t, d, in, owner, false, tado.CoAPReq{
+			Type: "CON", Code: "0.03", MID: 0x6000 + uint16(earlyMID.Add(1)),
+			Path: []string{"h", "7654321", "z", strconv.Itoa(zone), "act"},
+			Payload: append(tado.TLV{Tag: "4060", Val: []byte{byte(centi >> 8), byte(centi)}}.Encode(),
+				tado.TLV{Tag: "40a0", Val: []byte{0}}.Encode()...),
+		})
+	}
+	clock.advance(110 * time.Minute)
+	report()
+	tickHome(t, d)
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	clock.advance(10 * time.Minute)
+	tickHome(t, d)
+	if _, err := d.do(func(*tado.EmuState) (any, error) {
+		heating = d.heating[zone] != nil
+		plant = d.plant[zone] != nil && d.plant[zone].ep.Kind == plantHeat
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return heating, plant, out.String()
+}
+
+// TestHeatUpFollowsZoneBlock: a member that keeps an old overlay in its cache
+// does not hide the rise of a zone that follows its program. An overlay of the
+// zone and a warm room record nothing, and the log names why.
+func TestHeatUpFollowsZoneBlock(t *testing.T) {
+	cases := []struct {
+		name          string
+		zone          int
+		owner, member string
+		tempC         float64
+		overlay       byte
+		want          bool
+		logged        string
+	}{
+		{"old overlay on another member", 5, "VA1000000006", "VA1000000001", 17, 2, true, "zone 5 follows its program, but the last report of"},
+		{"overlay on the zone", 3, earlyValve, earlyValve, 17, 2, false, "zone 3 heat-up not recorded: overlay"},
+		{"room already warm", 3, earlyValve, earlyValve, 20.8, 0, false, "zone 3 heat-up not recorded: room at 20.80 C, target 21.00 C"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			heating, plant, logged := heatUpAfterRise(t, tc.zone, tc.owner, tc.member, tc.tempC, []byte{tc.overlay})
+			if heating != tc.want || plant != tc.want {
+				t.Errorf("heating=%t plant=%t, want %t", heating, plant, tc.want)
+			}
+			if !strings.Contains(logged, tc.logged) {
+				t.Errorf("log = %q, want %q", logged, tc.logged)
+			}
+		})
 	}
 }

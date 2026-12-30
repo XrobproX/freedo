@@ -825,6 +825,8 @@ block early.
   report reaches the target. The daemon discards an episode that has any of these: an open
   window, an overlay, away, an off block, a target change, a correction change, no report for
   `offline_after_sec`, no demand `40a0`, a length over 6 hours, or a rate outside 0.1 to 10 C/h.
+  The zone block decides whether an overlay runs, not the last report of each member. The log
+  names why a rise of the program opened no episode.
 - A correction change is a manual offset write. It moves `4060` by the delta, so the learner
   reads the step as the plant. It rejects a running episode only when the learner reads
   `4060`. On an owned zone with a fresh external reading the learner reads that reading, which

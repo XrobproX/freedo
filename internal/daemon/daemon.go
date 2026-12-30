@@ -284,7 +284,9 @@ type daemon struct {
 	thermal       map[int]*thermalModel
 	heating       map[int]*heatEpisode
 	thermalTarget map[int]float64
-	early         map[int]earlyStart
+	// heatUpBlock is the program block of each zone at the last tick, see programRose.
+	heatUpBlock map[int]scheduledBlock
+	early       map[int]earlyStart
 	// plant holds the plant episode each zone records now. It belongs to the
 	// engine goroutine; see plant_episode.go.
 	plant map[int]*plantRun
@@ -433,6 +435,7 @@ func newDaemon(in *tado.Install, emu *tado.EmuState, radio radio.Radio, dryRun b
 		thermal:            make(map[int]*thermalModel),
 		heating:            make(map[int]*heatEpisode),
 		thermalTarget:      make(map[int]float64),
+		heatUpBlock:        make(map[int]scheduledBlock),
 		early:              make(map[int]earlyStart),
 		plant:              make(map[int]*plantRun),
 		fw:                 make(map[string]*fwTransfer),

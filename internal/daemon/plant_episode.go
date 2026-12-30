@@ -225,13 +225,13 @@ func (d *daemon) recordPlant(e *tado.EmuState, inst *tado.Install, zone int, now
 		if run.ep.Kind == plantCool && !plantIdle(s, owned) {
 			d.endPlant(zone, "demand", now)
 			if owned {
-				d.openPlantOnset(inst, zone, run.ep.Samples[len(run.ep.Samples)-1], s, updated, now, overlays, seen)
+				d.openPlantOnset(e, inst, zone, run.ep.Samples[len(run.ep.Samples)-1], s, updated, now, overlays, seen)
 			}
 			return
 		}
 		run.add(s, updated)
 	}
-	if reason := d.plantEnd(inst, zone, run, now, overlays, seen); reason != "" {
+	if reason := d.plantEnd(e, inst, zone, run, now, overlays, seen); reason != "" {
 		d.endPlant(zone, reason, now)
 	}
 }
@@ -242,9 +242,9 @@ func (d *daemon) recordPlant(e *tado.EmuState, inst *tado.Install, zone int, now
 // starts at the last idle sample, so the fit sees the onset. The learner opens
 // its own heat-ups first in the same pass, so one onset makes one record.
 // endPlant drops the record when 4060 rises less than plantOnsetMinRiseC.
-func (d *daemon) openPlantOnset(inst *tado.Install, zone int, idle, s plantSample, updated, now time.Time, overlays map[string]bool, seen map[string]time.Time) {
+func (d *daemon) openPlantOnset(e *tado.EmuState, inst *tado.Install, zone int, idle, s plantSample, updated, now time.Time, overlays map[string]bool, seen map[string]time.Time) {
 	target := d.zoneSched[zone].c
-	if d.heating[zone] != nil || d.heatUpBlocker(inst, zone, overlays) != "" || target <= s.TempC+plantEps ||
+	if d.heating[zone] != nil || d.heatUpBlocker(e, inst, zone, overlays) != "" || target <= s.TempC+plantEps ||
 		d.plantOwnerGap(inst, zone, now, seen) != "" {
 		return
 	}
@@ -260,7 +260,7 @@ func (d *daemon) openPlantOnset(inst *tado.Install, zone int, idle, s plantSampl
 }
 
 // plantEnd names why the record of zone ends now, empty while it runs.
-func (d *daemon) plantEnd(inst *tado.Install, zone int, run *plantRun, now time.Time, overlays map[string]bool, seen map[string]time.Time) string {
+func (d *daemon) plantEnd(e *tado.EmuState, inst *tado.Install, zone int, run *plantRun, now time.Time, overlays map[string]bool, seen map[string]time.Time) string {
 	switch {
 	case len(run.ep.Samples) >= plantMaxSamples:
 		return "sample limit"
@@ -284,7 +284,7 @@ func (d *daemon) plantEnd(inst *tado.Install, zone int, run *plantRun, now time.
 	case run.ep.Kind == plantCool:
 		return ""
 	}
-	if blocker := d.heatUpBlocker(inst, zone, overlays); blocker != "" {
+	if blocker := d.heatUpBlocker(e, inst, zone, overlays); blocker != "" {
 		return blocker
 	}
 	switch {
