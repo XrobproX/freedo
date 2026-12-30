@@ -24,7 +24,7 @@ jobs:
           esac
       - uses: actions/checkout@v7.0.1
         with:
-          ref: fix/notify-every-manual-change
+          ref: test/ru02-late-push
       - uses: docker/setup-qemu-action@v4.4.0
       - uses: docker/setup-buildx-action@v4.4.1
       - uses: docker/login-action@v4.6.0

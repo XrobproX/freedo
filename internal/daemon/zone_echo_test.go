@@ -6,6 +6,7 @@ package daemon
 import (
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,8 +147,8 @@ func TestZoneEchoWithoutProgramQueuesNoRewrite(t *testing.T) {
 
 // TestRewriteBehindSetpointRestatesIt: a rewrite queued behind a setpoint the
 // valve has not taken yet restates that setpoint, not the older block. The
-// setpoint changes a running overlay and carries no 6440, so the rewrite
-// replaces it in the queue.
+// setpoint moves the target of a running overlay and carries 6440, so it stays
+// in the queue ahead of the rewrite.
 func TestRewriteBehindSetpointRestatesIt(t *testing.T) {
 	in := windowInstall(t, nil)
 	d, url := newWindowDaemon(t, in, newTestClock(windowStart), nil)
@@ -159,8 +160,9 @@ func TestRewriteBehindSetpointRestatesIt(t *testing.T) {
 	if _, err := d.do(func(e *tado.EmuState) (any, error) { return nil, e.EnqueueZoneRewrite(writer, 10) }); err != nil {
 		t.Fatal(err)
 	}
+	wantTags(t, "the setpoint", deliverAck(t, d, in, writer), map[string]string{"6280": "09c4", "6240": "02", "6440": "0001"})
 	wantTags(t, "the rewrite", deliverAck(t, d, in, writer), map[string]string{"6280": "09c4", "6240": "02"}, "6440")
-	wantNoWrites(t, "the replaced setpoint", d, writer)
+	wantNoWrites(t, "after the rewrite", d, writer)
 	wantZoneTarget(t, "after the rewrite", url, 10, 25)
 }
 
@@ -215,4 +217,42 @@ func TestSetpointBehindReturnStartsOverlay(t *testing.T) {
 		last = deliverAck(t, d, in, writer)
 	}
 	wantTags(t, "the setpoint", last, map[string]string{"6240": "02", "6280": "0898", "6440": "0001"})
+}
+
+// TestLateValvePushKeepsDashboardSetpoint: a room with a wall thermostat as the
+// writer and two valves. Both valves confirmed the second of two dashboard
+// setpoints, then a push of the first one, which one valve encoded before,
+// reaches the coordinator. The target stays and the thermostat gets nothing.
+func TestLateValvePushKeepsDashboardSetpoint(t *testing.T) {
+	const thermostat, valve, other = "RU1000000001", "VA1000000003", "VA1000000002"
+	y := strings.Replace(fixtureInstallYAML, "[RU1000000001, VA1000000003]", "[RU1000000001, VA1000000003, VA1000000002]", 1)
+	y = strings.Replace(y, "  - {number: 3, name: office, kind: heating, circuit: 1, members: [VA1000000002], reporter: VA1000000002}\n", "", 1)
+	in, err := tado.Parse([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newTestClock(windowStart)
+	d, url := newWindowDaemon(t, in, clock, nil)
+	writer := wireOf(t, in, thermostat)
+	seedBlock(t, d, in, thermostat, 1, bedroomBlock(2000)...)
+	for i, c := range []float64{21, 23} {
+		if _, code := postZone(t, url, 1, "setpoint", map[string]any{"setpointC": c}); code != http.StatusOK {
+			t.Fatalf("setpoint %v: code=%d", c, code)
+		}
+		deliver(t, d, in, writer)
+		clock.advance(20 * time.Second)
+		for j, ref := range []string{valve, other} {
+			echoZone(t, d, in, ref, 1, 0x9840+uint16(2*i+j), bedroomBlock(uint16(c*100)))
+		}
+		for _, ref := range []string{thermostat, valve, other} {
+			dropQueue(t, d, wireOf(t, in, ref))
+		}
+	}
+
+	clock.advance(time.Minute)
+	echoZone(t, d, in, valve, 1, 0x9850, bedroomBlock(2100))
+	wantZoneTarget(t, "after the late push", url, 1, 23)
+	if n := pending(t, d, writer); n != 0 {
+		t.Errorf("the thermostat holds %d queued frames, want none", n)
+	}
 }

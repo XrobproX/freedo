@@ -157,7 +157,8 @@ type Action struct {
 	// the anchor the bridge holds, and ends with no air time when there is none.
 	// A repeated answer to a retransmitted CON uses it once an earlier answer for
 	// that CON counts: the device that sent the CON is awake, and the
-	// repeat was not worth a train.
+	// repeat was not worth a train. A zone relay that does not wait for the next
+	// exchange with its target uses it too.
 	NoBootstrap bool
 	// AnswerCounts marks the frame of an answer to a CON that counts against the
 	// budget of re-acks: the daemon calls NoteAnswerSent with AnswerMID when the
@@ -297,8 +298,8 @@ type SetpointParams struct {
 	// OpenWindow 1 opens the window (62e0) of a zone the daemon does not
 	// drive. 0 keeps the 62e0 the zone holds: see zoneOpenWindow.
 	OpenWindow byte
-	// RunningOverlay marks a write that updates an overlay the zone already
-	// runs, so the block carries no 6440.
+	// RunningOverlay marks a write that keeps the target of an overlay the zone
+	// already runs, so the block carries no 6440.
 	RunningOverlay bool
 	// Off writes the room off overlay (6260=0, no 6280) instead of Setpoint.
 	Off bool
@@ -468,6 +469,7 @@ type queuedDownlink struct {
 	fragTag       uint16 // RFC 4944 tag of the current fragmented attempt
 	requireCoAP   bool   // Enhanced ACK proves reception, not completion
 	responseRetry bool   // captured NON 2.xx relay or auth answer: retry as one MAC transmission
+	early         bool   // zone relay: goes out at once on the anchor, see releaseEarly
 	origin        Origin
 	tries         int
 	seq           byte // MAC seq of the last attempt
@@ -662,6 +664,8 @@ type EmuState struct {
 	// conditional GET of d/config against this: matching ETag -> 2.03 Valid,
 	// otherwise it resends the document with its ETag.
 	cfgDoc map[string]cfgSnapshot
+	// ruNotify identifies thermostats explicitly configured by the operator.
+	ruNotify map[string]bool
 	// moduleID holds, per wall thermostat (wire EUI hex), the interface module
 	// id (tag 015d) it reported itself, and moduleLearned a value the owner has
 	// not persisted yet. moduleCleared marks the thermostats whose id the
@@ -827,6 +831,8 @@ type EmuState struct {
 	routerAdvertPending bool
 	fragTag             uint16
 	stats               EmuStats
+	// dueRelays holds the targets of the relays that TakeDueRelays hands out.
+	dueRelays           [][]byte
 	acceptedInboundIPv6 []byte
 
 	bridgeFrames int    // Data frames seen carrying our own source prefix
@@ -879,6 +885,7 @@ func NewEmu(cfg EmuConfig, log *UnhandledLogger) *EmuState {
 		tempUnitF:      map[string]bool{},
 		offlineSched:   map[string]bool{},
 		cfgDoc:         map[string]cfgSnapshot{},
+		ruNotify:       map[string]bool{},
 		moduleID:       map[string]uint16{},
 		moduleCleared:  map[string]bool{},
 		moduleSource:   map[string]string{},
@@ -2381,9 +2388,8 @@ func wireFromIID(iid []byte) []byte {
 // The datagram goes out verbatim - same MID, token, options and payload, source
 // address preserved, hop limit decremented - which is what the real bridge does:
 // the second hop of every relayed pair in the capture is byte-identical to what
-// BuildZoneRelay emits, checksum included. The target is a sleepy node, so the
-// frame is queued and rides out at its next rendezvous instead of being
-// transmitted into the void.
+// BuildZoneRelay emits, checksum included. The hop is due at once, in the next
+// CSL window of the target (TakeDueRelays).
 func (e *EmuState) relayZone(f *Frame, m *CoAPMessage, class FrameClass, srcLbl, dstLbl string) {
 	if e.cfg.NoAutoQueue {
 		return
@@ -2404,6 +2410,58 @@ func (e *EmuState) relayZone(f *Frame, m *CoAPMessage, class FrameClass, srcLbl,
 	e.stats.ZoneRelays++
 	e.queueZoneHop(dst, m, pkt, fmt.Sprintf("zone-relay %s %s mid=%04x %s->%s",
 		m.Type, m.Code, m.MID, srcLbl, e.name(dst)), f.SrcEUI())
+	e.markRelayDue(dst, zoneHopID(hexEUI(f.SrcEUI()), m))
+}
+
+// markRelayDue marks the waiting relay id of dst to go out at once. A copy that
+// the sender retransmits marks a relay that still waits again.
+func (e *EmuState) markRelayDue(dst []byte, id string) {
+	for _, d := range e.queue[hexEUI(dst)] {
+		if d.kind == "zone" && d.relayID == id && !d.inFlight {
+			d.early = true
+			e.dueRelays = append(e.dueRelays, slices.Clone(dst))
+			return
+		}
+	}
+}
+
+// TakeDueRelays returns the wire EUI of each device that has a relay to send at
+// once at the head of its queue, and clears the list. A relay behind another
+// downlink goes out when that one ends.
+func (e *EmuState) TakeDueRelays() [][]byte {
+	var out [][]byte
+	for _, dst := range e.dueRelays {
+		key := hexEUI(dst)
+		if q := e.queue[key]; len(q) > 0 && q[0].early && !q[0].inFlight && !e.fwLock[key] {
+			out = append(out, dst)
+		}
+	}
+	e.dueRelays = nil
+	return out
+}
+
+// ReleaseEarlyRelay ends the immediate attempts of a relay: the bridge has no
+// anchor for the target, or the last try got no Enhanced ACK. The relay stays
+// queued with its tries back and goes out at the next exchange with the target.
+// It reports false when the attempt is not such a relay or has tries left.
+func (e *EmuState) ReleaseEarlyRelay(dstEUI []byte, seq byte, noAnchor bool) bool {
+	q := e.queue[hexEUI(dstEUI)]
+	if len(q) == 0 || !q[0].early || !q[0].inFlight || q[0].seq != seq {
+		return false
+	}
+	if !noAnchor && q[0].tries < maxDownlinkTries {
+		return false
+	}
+	if noAnchor {
+		e.stats.DownlinksSent--
+	}
+	q[0].releaseEarly()
+	return true
+}
+
+func (d *queuedDownlink) releaseEarly() {
+	d.early, d.inFlight, d.awaitingCSL, d.deferred = false, false, false, false
+	d.tries, d.retryAt = 0, time.Time{}
 }
 
 // fanOutZone re-emits a zone PUT addressed to us to the zone's other members.
@@ -2477,7 +2535,7 @@ func (e *EmuState) buildZoneHop(f *Frame, m *CoAPMessage, srcIID, dst []byte, cl
 // its CON and every retransmission costs a relay round trip.
 func (e *EmuState) queueZoneHop(dst []byte, m *CoAPMessage, pkt []byte, desc string, origin []byte) {
 	src := hexEUI(origin)
-	id := fmt.Sprintf("%s|%s|%s|%04x", src, m.Type, m.Code, m.MID)
+	id := zoneHopID(src, m)
 	key := hexEUI(dst)
 	q := e.queue[key]
 	for _, d := range q {
@@ -2513,6 +2571,11 @@ func (e *EmuState) queueZoneHop(dst []byte, m *CoAPMessage, pkt []byte, desc str
 		}
 	}
 	e.queue[key] = e.trimZoneHops(key, slices.Insert(kept, at, hop))
+}
+
+// zoneHopID identifies the message that a zone hop re-emits for origin.
+func zoneHopID(origin string, m *CoAPMessage) string {
+	return fmt.Sprintf("%s|%s|%s|%04x", origin, m.Type, m.Code, m.MID)
 }
 
 // hopZone names the zone whose z/s block a relayed datagram carries: the query
@@ -4560,6 +4623,12 @@ func (e *EmuState) mergeDeviceConfigOn(base cfgSnapshot, key string, w ConfigWri
 	var etagInput []byte
 	kind := e.deviceKind(key)
 	if kind == KindThermostat {
+		if (!e.ruNotify[key] || !e.thermostatInZone(key)) && w.ChangeNotify == nil {
+			tlvs := parseTLVList(base.body)
+			if bits, ok := tlvU16(tlvs, changeNotifyTag); ok && bits != 0 {
+				base.body = encodeTLVs(withoutTag(tlvs, changeNotifyTag))
+			}
+		}
 		etagInput = append(e.flowETagInput(), e.measureETagInput(key)...)
 	}
 	return mergeConfigDocument(base, w, etagInput, kind)
@@ -4854,17 +4923,18 @@ func (e *EmuState) ServesConfigOnRead(target string) bool {
 // wall thermostat. Its d/config client (config_request_build@0x1e64c) GETs with
 // the stored ETag, and config_report_response_handle@0x1e4b4 parses a 2.05 body
 // through the per-tag callback at 0x1e2e8, which hands 0140 to
-// cfg_set_and_report. The other tags stay with the installation.
+// cfg_set_and_report. Thermostat 0158 is additionally allowed only on an
+// explicit experimental write; the other tags stay with the installation.
 var servedConfigTags = map[string]bool{"0140": true}
 
 var errThermostatConfig = errors.New("tado: this device ignores a d/config write payload; " +
-	"its served d/config document takes only calibOffset (tag 0140)")
+	"its served d/config document takes only calibOffset (tag 0140) and, for thermostats, experimental stateBits (tag 0158)")
 
 // serveConfig merges a write to a read-served device (wall thermostat or
 // wireless sensor) into the document it is served, under a new ETag. The device
 // takes the document on its next d/config GET, answered 2.05, which the re-read
 // trigger brings at once (setConfigDocument). A write that moves a tag outside
-// servedConfigTags is refused whole; a write that sets only tags stripped for
+// servedConfigTags or an explicit thermostat 0158 is refused whole; a write that sets only tags stripped for
 // that device kind (such as 0149 on a thermostat or sensor) leaves the served
 // document unchanged and reports success.
 func (e *EmuState) serveConfig(wire []byte, w ConfigWrite) error {
@@ -4876,12 +4946,26 @@ func (e *EmuState) serveConfig(wire []byte, w ConfigWrite) error {
 	if len(w.Etag) > 0 || w.Resend {
 		return errThermostatConfig
 	}
+	if e.isThermostat(key) && w.ChangeNotify != nil {
+		if _, err := e.thermostatNotificationConfig(key); err != nil {
+			return err
+		}
+	}
 	_, snap, err := e.mergeDeviceConfig(key, w)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(configTagsKept(base), configTagsKept(snap)) {
+	allowNotify := e.isThermostat(key) && w.ChangeNotify != nil
+	if !bytes.Equal(configTagsKept(base, allowNotify), configTagsKept(snap, allowNotify)) {
 		return errThermostatConfig
+	}
+	if allowNotify && !bytes.Equal(base.etag, snap.etag) && !e.ConfigRereadQueued(key) {
+		if err := e.queueConfigReread(key); err != nil {
+			return err
+		}
+	}
+	if allowNotify {
+		e.ruNotify[key] = true
 	}
 	e.setConfigDocument(key, snap)
 	return nil
@@ -4961,10 +5045,10 @@ func (e *EmuState) ConfigRereadQueued(target string) bool {
 }
 
 // configTagsKept encodes the document without its ETag and servedConfigTags.
-func configTagsKept(doc cfgSnapshot) []byte {
+func configTagsKept(doc cfgSnapshot, allowNotify bool) []byte {
 	var kept []TLV
 	for _, tlv := range withoutConfigETag(parseTLVList(doc.body)) {
-		if !servedConfigTags[tlv.Tag] {
+		if !servedConfigTags[tlv.Tag] && !(allowNotify && tlv.Tag == changeNotifyTag) {
 			kept = append(kept, tlv)
 		}
 	}
@@ -5420,6 +5504,7 @@ func (e *EmuState) DropQueue(target string) int {
 
 // NextQueuedDownlink builds the next attempt for an explicit coordinator
 // dispatch. It uses the same FIFO and accounting path as an uplink rendezvous.
+// A relay that goes out before the next exchange with its target gets no train.
 func (e *EmuState) NextQueuedDownlink(target string) ([]Action, bool, error) {
 	wire, label, err := e.resolve(target)
 	if err != nil {
@@ -5428,6 +5513,7 @@ func (e *EmuState) NextQueuedDownlink(target string) ([]Action, bool, error) {
 	actions, ok := e.nextDownlink(wire, label)
 	for i := range actions {
 		actions[i].QueueTarget = target
+		actions[i].NoBootstrap = actions[i].NoBootstrap || e.queue[hexEUI(wire)][0].early
 	}
 	return actions, ok, nil
 }
@@ -5515,6 +5601,9 @@ func (e *EmuState) nextDownlink(dstEUI []byte, label string) ([]Action, bool) {
 		}
 		if d.inFlight && !d.retryAt.IsZero() && e.cfg.Now().Before(d.retryAt) {
 			return nil, false
+		}
+		if d.early && d.inFlight && d.tries >= maxDownlinkTries {
+			d.releaseEarly()
 		}
 		if d.inFlight && d.tries >= maxDownlinkTries {
 			e.queue[key] = e.queue[key][1:]
@@ -6324,6 +6413,16 @@ const (
 	rsnTimerDropped      = "overlay-timer-dropped"
 )
 
+// routineReasons are events that the emulator handled. The log keeps them for
+// diagnosis, and Unhandled leaves them out.
+var routineReasons = map[string]bool{
+	rsnAuthAccepted:    true,
+	rsnSessionAdopted:  true,
+	rsnUTCOffsetPush:   true,
+	rsnUTCOffsetChange: true,
+	rsnModuleLearned:   true,
+}
+
 // UnhandledLogger is the structured sink for everything the emulator cannot
 // fully handle. It is safe for concurrent use.
 type UnhandledLogger struct {
@@ -6367,6 +6466,21 @@ func (l *UnhandledLogger) Total() int {
 	n := 0
 	for _, v := range l.counts {
 		n += v
+	}
+	return n
+}
+
+// Unhandled returns the number of logged events without the routine ones.
+func (l *UnhandledLogger) Unhandled() int {
+	n := 0
+	for reason, v := range l.Counts() {
+		// The details of an event follow its reason after a space or an equals sign.
+		if i := strings.IndexAny(reason, " ="); i >= 0 {
+			reason = reason[:i]
+		}
+		if !routineReasons[reason] {
+			n += v
+		}
 	}
 	return n
 }

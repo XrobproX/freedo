@@ -705,6 +705,9 @@ func (d *daemon) handleCSLCompletion(completion radio.CSLCompletion) {
 		return
 	}
 	d.emu.CompleteQueuedDownlinkAttempt(action.Bytes[3:11], action.Bytes[2])
+	if d.releaseEarlyRelay(action, target, completion) {
+		return
+	}
 	if completion.Result == nil || completion.Result.Sent == 0 {
 		delay := proactiveDownlinkRetryBackoff
 		switch {
@@ -844,14 +847,49 @@ func (d *daemon) queueTarget(action tado.Action) string {
 	if action.QueueTarget != "" {
 		return action.QueueTarget
 	}
-	if inst := d.inst.Load(); inst != nil && len(action.Bytes) >= 11 {
+	if len(action.Bytes) >= 11 {
+		if serial := d.serialOf(action.Bytes[3:11]); serial != "" {
+			return serial
+		}
+	}
+	return action.Node
+}
+
+// serialOf names the installed device with a wire EUI, or returns "".
+func (d *daemon) serialOf(wire []byte) string {
+	if inst := d.inst.Load(); inst != nil {
 		for _, device := range inst.Devices {
-			if bytes.Equal(action.Bytes[3:11], device.WireEUI()) {
+			if bytes.Equal(wire, device.WireEUI()) {
 				return device.Serial
 			}
 		}
 	}
-	return action.Node
+	return ""
+}
+
+// dispatchDueRelays sends the zone relays that the last frame queued, after the
+// answer to that frame.
+func (d *daemon) dispatchDueRelays() {
+	for _, wire := range d.emu.TakeDueRelays() {
+		if target := d.serialOf(wire); target != "" && !d.dryRun {
+			d.requestQueuedDispatch(target)
+		}
+	}
+}
+
+// releaseEarlyRelay puts a relay whose immediate attempts failed back in the
+// queue, where it waits for the next exchange with its target. A command queued
+// behind it does not wait with it.
+func (d *daemon) releaseEarlyRelay(action tado.Action, target string, completion radio.CSLCompletion) bool {
+	noAnchor := errors.Is(completion.Err, cc1101.ErrCSLTxNoAnchor)
+	missed := completion.Result != nil && completion.Result.Sent > 0 && completion.Result.Ack == nil
+	if !action.ZoneRelay || !(noAnchor || missed) || !d.emu.ReleaseEarlyRelay(action.Bytes[3:11], action.Bytes[2], noAnchor) {
+		return false
+	}
+	if slices.ContainsFunc(d.emu.Queue(target), func(q tado.QueueEntry) bool { return q.Kind != "zone" }) {
+		d.requestQueuedDispatch(target)
+	}
+	return true
 }
 
 func (d *daemon) waitCSLAdmission(target string, err error) bool {
@@ -1168,6 +1206,7 @@ func (d *daemon) frame(fr []byte) {
 func (d *daemon) handleFrame(fr []byte, paired bool) {
 	d.publishRx(fr)
 	actions := d.emu.OnFrame(fr)
+	defer d.dispatchDueRelays()
 	// After the answer: the report takes its 2.05 before the zone writes.
 	defer d.takeWindowReports(d.emu)
 	defer d.takeOverlayReports(d.emu)
@@ -2415,6 +2454,7 @@ func (d *daemon) mux() *http.ServeMux {
 	m.HandleFunc("POST /api/nodes/{id}/childlock", d.postChildLock)
 	m.HandleFunc("GET /api/nodes/{id}/display", d.getDisplay)
 	m.HandleFunc("PUT /api/nodes/{id}/display", d.putDisplay)
+	m.HandleFunc("PUT /api/nodes/{id}/notification", d.putNotification)
 	m.HandleFunc("POST /api/nodes/{id}/identify", d.postIdentify)
 	m.HandleFunc("POST /api/nodes/{id}/beep", d.postIdentify) // alias of identify
 	m.HandleFunc("POST /api/nodes/{id}/calibrate", d.postCalibrate)
@@ -2552,7 +2592,7 @@ func (d *daemon) healthBase() (map[string]any, bool) {
 	}
 	unhandled := 0
 	if d.ulog != nil {
-		unhandled = d.ulog.Total()
+		unhandled = d.ulog.Unhandled()
 	}
 	health := map[string]any{
 		"ok": true, "mode": d.mode, "tx": !d.dryRun,
@@ -2889,10 +2929,12 @@ func (d *daemon) nodeViews(e *tado.EmuState) []tado.ValveView {
 			}
 		}
 		vv.Serial, vv.Room = dev.Serial, dev.Label
-		if dev.Kind == tado.KindValve {
+		if dev.Kind == tado.KindValve || dev.Kind == tado.KindThermostat {
 			if ds, err := e.DisplaySettings(dev.Short()); err == nil {
 				vv.Display = &ds
 			}
+		}
+		if dev.Kind == tado.KindValve {
 			locked := e.ChildLocked(hex.EncodeToString(dev.WireEUI()))
 			vv.ChildLock = &locked
 		}
@@ -3104,19 +3146,29 @@ func (d *daemon) nextZoneBlock(e *tado.EmuState, inst *tado.Install, zone int, n
 	return nextScheduleChange(programs, now, d.programClock(inst))
 }
 
-// runningOverlay reports whether the node runs an overlay on zone when a new
-// write reaches it: the one a write queued ahead sets, else the one it took
-// last. A write that keeps one running updates it, so it carries no 6440.
-func runningOverlay(e *tado.EmuState, short string, zone int) bool {
-	if block, ok := e.PendingZoneBlock(short, zone); ok {
-		return block.Overlay != overlayAutoMode
-	}
-	for _, n := range e.Nodes() {
-		if n.Short == short {
-			return n.LastOverlay != 0
+// keepsOverlayTarget reports whether a new overlay write leaves the target of
+// zone as the node holds it: the overlay a write queued ahead sets, else the one
+// it took last. Such a write only changes the end of the overlay, so it carries
+// no 6440. want is the new setpoint, nil for off. A held target that is not
+// known counts as a change.
+func keepsOverlayTarget(e *tado.EmuState, short string, zone int, want *float64) bool {
+	block, ok := e.PendingZoneBlock(short, zone)
+	if !ok {
+		if !slices.ContainsFunc(e.Nodes(), func(n tado.NodeState) bool { return n.Short == short && n.LastOverlay != 0 }) {
+			return false
+		}
+		if block, ok = e.ZoneBlock(zone); !ok {
+			return false
 		}
 	}
-	return false
+	if block.Overlay == overlayAutoMode {
+		return false
+	}
+	off := block.Enabled != nil && !*block.Enabled
+	if want == nil || off {
+		return want == nil && off
+	}
+	return block.SetpointC != nil && roundCenti(*block.SetpointC) == roundCenti(*want)
 }
 
 // applyHomeState pushes the home flag, the per-zone scheduled blocks and the
@@ -3643,7 +3695,7 @@ func (d *daemon) postSetpoint(w http.ResponseWriter, r *http.Request) {
 				sp.Duration, sp.EndRule = next.Sub(now), tado.OverlayEndUntilNext
 			}
 		}
-		sp.RunningOverlay = overlay != overlayAutoMode && runningOverlay(e, n.Short(), id)
+		sp.RunningOverlay = overlay != overlayAutoMode && keepsOverlayTarget(e, n.Short(), id, &sp.Setpoint)
 		if err := e.EnqueueSetpoint(target, sp); err != nil {
 			return nil, err
 		}
@@ -4015,20 +4067,50 @@ func (d *daemon) putDisplay(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &b) {
 		return
 	}
+	d.writeDisplay(w, r, n, target, b.ID, tado.DisplaySettingsWrite{Orientation: b.Orientation, Notification: b.Notification, Via: b.Via})
+}
+
+// putNotification writes the change notification alone. The dashboard calls it
+// through ingress, which must not reach the other fields of putDisplay.
+func (d *daemon) putNotification(w http.ResponseWriter, r *http.Request) {
+	n, target, ok := d.pathNode(w, r)
+	if !ok {
+		return
+	}
+	var b struct {
+		Notification *bool `json:"notification"`
+	}
+	if !decodeBody(w, r, &b) {
+		return
+	}
+	if b.Notification == nil {
+		writeErr(w, http.StatusBadRequest, "notification is required")
+		return
+	}
+	d.writeDisplay(w, r, n, target, nil, tado.DisplaySettingsWrite{Notification: b.Notification})
+}
+
+// writeDisplay answers a display write. A valve gets the write itself. A wall
+// thermostat ignores a d/config payload, so its answer tells what the daemon
+// serves and whether a re-read waits.
+func (d *daemon) writeDisplay(w http.ResponseWriter, r *http.Request, n *tado.Device, target string, wantID *int, dw tado.DisplaySettingsWrite) {
 	inst := d.inst.Load()
 	v, err := d.doReq(r, func(e *tado.EmuState) (any, error) {
-		id, err := resolveID(e, inst, n.Short(), b.ID)
-		if err != nil {
+		id, err := resolveID(e, inst, n.Short(), wantID)
+		if err != nil && n.Kind != tado.KindThermostat {
 			return nil, err
 		}
-		dw := tado.DisplaySettingsWrite{Orientation: b.Orientation, Notification: b.Notification, Via: b.Via}
 		if err := e.EnqueueDisplaySettings(target, id, dw); err != nil {
 			return nil, err
 		}
+		reread := e.ConfigRereadQueued(target)
 		d.dispatchQueued(e, target)
 		display, err := e.DisplaySettings(target)
 		if err != nil {
 			return nil, err
+		}
+		if n.Kind == tado.KindThermostat {
+			return map[string]any{"queued": false, "served": true, "reread": reread, "pending": e.Pending(target), "display": display}, nil
 		}
 		return map[string]any{"queued": true, "pending": e.Pending(target), "display": display}, nil
 	})

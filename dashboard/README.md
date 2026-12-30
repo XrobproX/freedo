@@ -17,7 +17,7 @@ SvelteKit 3 needs Node 22.17 or later. Run the commands in this directory.
 | `npm run embed` | Copy `build/` to `../internal/web/dist`, the directory that the daemon embeds. |
 | `npm run dev` | Start the development server. `FREEDO_DEV_API` names the daemon (default `http://127.0.0.1:8080`). |
 | `npm run prefix-check` | Check the build under a path prefix. See below. |
-| `npm run ui-check` | Drive the controls in headless Chrome against the daemon: typing in the schedule editor, a refused command, the first end rule, Turn off, the profiles on the Programs screen, the rooms and devices, the radio diagnostics of a valve, the first setup on an empty database, the download and the restore of a backup, the banner and the return to normal of a daemon that waits after an import, and the statistics: the switch, the report of a room, the consumption page, the price, the reason of a stopped fuel counter, and the consumption advisor (the split of the fuel, a suggestion with its saving range and link, the 7-day window, a model that is not ready, the comfort limit). The settings of a room save the shared space. `FREEDO_BIN` names a daemon binary that embeds the build. |
+| `npm run ui-check` | Drive the controls in headless Chrome against the daemon: typing in the schedule editor, a refused command, the first end rule, Turn off, the profiles on the Programs screen, the rooms and devices, the radio diagnostics of a valve, the first setup on an empty database, the download and the restore of a backup, the banner and the return to normal of a daemon that waits after an import, and the statistics: the switch, the report of a room, the consumption page, the price, the reason of a stopped fuel counter, and the consumption advisor (the split of the fuel, a suggestion with its saving range and link, the 7-day window, a model that is not ready, the comfort limit). The settings of a room save the shared space. The import from tado writes the selected rooms alone. `FREEDO_BIN` names a daemon binary that embeds the build. |
 
 To run the daemon with the dashboard:
 
@@ -115,8 +115,8 @@ calibration, firmware, and the debug routes that read raw memory or raw answers.
 line widens what a Home Assistant user can do without the token. The list holds the installation and
 pairing calls, so the pages Rooms and devices and First setup work under the add-on. Where the wider route also
 writes a field that ingress must not reach, the client calls a route that carries one field:
-`PUT /api/install/timezone`, `PUT /api/install/boiler`, `PUT /api/install/devices/{ref}/zone` and
-`POST /api/pair/devices/{ref}`.
+`PUT /api/install/timezone`, `PUT /api/install/boiler`, `PUT /api/install/devices/{ref}/zone`,
+`PUT /api/nodes/{id}/notification` and `POST /api/pair/devices/{ref}`.
 
 The backup is a class of its own. `src/lib/backup.ts` calls `GET /api/state/export` and
 `POST /api/state/import`, which are not in that list and are not methods of the client in `api.ts`. They

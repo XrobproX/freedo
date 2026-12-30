@@ -241,10 +241,15 @@ room overlay set in away: `6160=2 6180=0 6020=1 61e0=0 6240=2 6260=1 6280=<targe
 `6160=1 61e0=1 6200=<program> 6240=2 6260=1 6280=<target>` with no `6440`.
 
 Tag `6440=0001` marks the start or the end of an overlay: a manual set, a
-cancel, a return to schedule. A write that updates a running overlay omits it.
-These writes omit it: a timer arm, the hot water timer, the `62e0` write of an
-open window, and the write of a home or away switch to a zone that runs an
-overlay.
+cancel, a return to schedule. A write that keeps the target of a running overlay
+omits it. A write that moves the target carries it: the five overlays that the app
+set in a row on one zone each carried it (below). The display shows a remote
+change on this tag (`0158` bit 9), so without it only the first manual change
+shows (`keepsOverlayTarget`, `TestZoneSetpointOverOverlayMarksANewTarget`). One
+VA02 and one RU02 without a boiler showed the animation on each of several new
+targets in a row (user test of 2026-12-29). These writes omit it: a timer arm, the
+hot water timer, the `62e0` write of an open window, and the write of a home or
+away switch to a zone that runs an overlay.
 
 One rule fits all 16 distinct `z/s?id=N` writes of the away capture (7 to away,
 1 away temperature change, 1 open window, 7 to home). The rule applies to a
@@ -615,9 +620,14 @@ of the tado app: the cloud writes `0200` with the mode on and `0000` with it off
 The document of the wall thermostat is shorter:
 `0143 0140 015d 015c 02b3 015e.. 0158`, with no `021a`, no `0149` and
 `0158`=`0000` (app capture and long watch capture). freedo serves that shape to
-the thermostat (`thermostatConfigDocDefaults`). A stored thermostat document in
-the valve shape changes its ETag once at the next start, and the thermostat reads
-it again. The thermostat has no motor, so the read homes nothing.
+the thermostat (`thermostatConfigDocDefaults`), unless an operator turns on its
+change notification, which sets bit 9 and requests a re-read. That needs a room
+record and the held interface module id in the document, or no id after a clear.
+One RU02 without a boiler read the document with bit 9 set (`2.05`), held it at
+its next GET (`2.03`) and showed the animation on a remote change (log of
+2026-12-29). The behavior with a boiler is untested. A stored thermostat document
+in the valve shape changes its ETag once at the next start, and the thermostat
+reads it again. The thermostat has no motor, so the read homes nothing.
 
 Tag `015d` is the id of the interface module of the device. It has no default.
 Every valve document carries 112 (0 reads as 112). Any other value leaves the
@@ -810,8 +820,9 @@ write that moves only `0140` goes into the served document under a new ETag and 
 stored with the desired state. `config_report_response_handle`@0x1e4b4 parses the
 body through the per-tag callback at 0x1e2e8. The callback hands `0140` to
 `cfg_set_and_report` (0x1e346), then stores the ETag of the option in `015a`
-(`TestThermostatCalibOffsetServed`). A write that moves any other tag stays
-refused. The callback takes `02b2`, `02b3` and the rest too, but the installation
+(`TestThermostatCalibOffsetServed`). An explicit thermostat `0158` write is also
+accepted under the conditions of "d/config write". A write that
+moves any other tag stays refused. The callback takes `02b2`, `02b3` and the rest too, but the installation
 owns them. The thermostat registers `d/dbg2/tlvs` too, and its image holds the store and the
 `0140` handler of the valve (see "Debug resources"). No capture shows it apply a record there, so
 mode `dbg2` stays refused on the thermostat.
@@ -1503,10 +1514,13 @@ Stale reports:
   change and the earlier ones replaced less than 8 minutes ago. A delivered write, a device
   overlay and an overlay end are changes of this kind.
 - A `PUT z/s?lid=N` report of a block that a write replaced inside 8 minutes is stale when
-  its sender is the zone owner, or when the sender is a member that does not hold the newest
-  written block. The window is longer than the 465 s of the longest path above.
-- A member that holds the newest block and then reports a replaced block changed the zone
-  itself. freedo relays the report and takes it as it takes any other change.
+  its sender is the zone owner, when the sender is a member that does not hold the newest
+  written block, or when a member of a zone with a device owner sends it to the coordinator.
+  A member sends its own change to `63a0` first, so a replaced block that reaches the
+  coordinator alone is a late copy. Its fan-out would revert the owner. The window is longer
+  than the 465 s of the longest path above.
+- A member that holds the newest block and then reports a replaced block to the owner changed
+  the zone itself. freedo relays the report and takes it as it takes any other change.
 - A stale report of a member is not cached, not relayed and not fanned out. freedo answers
   `2.04` and queues the newest block to the member as a normal coordinator `z/s` write, so
   the device that holds the old block takes the new one. A write of the zone block that
@@ -1530,11 +1544,11 @@ Known gaps of the rule:
 
 - The `2.04` of a member is lost: until a later copy of the write is answered, a wheel change
   back to the old block counts as stale.
-- Every earlier copy of an old MID is lost and a late copy arrives after the member confirmed
-  the newest block: freedo takes the old block as a change.
+- Every earlier copy of an old MID to the owner is lost and a late copy arrives after the member
+  confirmed the newest block: freedo takes the old block as a change.
 - For a `lid=` push the record changes a short time after the `2.04` (inferred). A report of
-  the old block inside that window comes from a member that freedo holds at the newest block:
-  freedo takes it as a change.
+  the old block to the owner inside that window comes from a member that freedo holds at the
+  newest block: freedo takes it as a change.
 - A change that the device makes alone (the `62a0` default block, a timer) counts as a local
   change.
 
@@ -2449,6 +2463,13 @@ The bridge relay adds exactly 1 byte to the frame: the in-line hop limit, becaus
 datagram can no longer compress 63 into the IPHC HLIM field. The relay latency is 0.15 to
 2.7 s, which the 1 s CSL period bounds.
 
+freedo also sends a relay at once, on the sample anchor that the bridge holds for the target, and
+never with a train of one period. When the bridge has no anchor, or 4 tries get no Enhanced ACK,
+the relay stays queued and goes out at the next exchange with the target, where a train is allowed.
+A copy that the sender retransmits starts the immediate attempts of a waiting relay again. A relay
+behind another downlink of the target goes out when that one ends. Tested with synthetic
+frames only (`TestZoneRelayDispatchedAtOnce`), not on a plant.
+
 Heat demand chain, detail:
 
 - A valve publishes `40a0` on two paths. One is `PUT h/<home>/z/N/act` with `40a0` alone.
@@ -2785,7 +2806,17 @@ Enhanced ACK phase.
   board on 2026-12-17 with six such devices of a switched off commercial bridge (-49 to -63 dBm) and one
   valve at -47 dBm. The bridge learns the period of each sender from its frames and takes the next
   sample when a broadcast is due, at most two samples later.
-- Drift. The bridge measures none and follows the nominal period of 1 s. The commercial rule
+- Dead zone. A device misses an anchored train about half of the time when its sample falls in a zone
+  of about 700 us of the wake frame step, although the train covers the sample. Measured on a plant
+  with 9 devices from the `csl tx` lines (13 h on 2026-12-28 and 2 days from 2026-12-05), first
+  attempts on an anchor 25 to 250 s old, with the zone and the drift of each device fitted on half of
+  them: on the other half, 41 % and 38 % lost in the zone, 3 % and 2 % outside. The zone is 1700 to
+  2400 us after a multiple of the step (4005 us on the CC1101), counted from the start instant of the
+  train. An independent bridge firmware found the same zone with an SDR, 1250 to 1950 us after the
+  preamble of a wake frame ([tado-bridge-firmware](https://github.com/aavdiere/tado-bridge-firmware)).
+  The bridge starts the train up to one step earlier to keep the predicted sample out of the zone.
+- Drift. The bridge estimates it for the phase of the train only, and the window follows the nominal
+  period of 1 s. The commercial rule
   (two samples at least 60 periods apart, error above 480 us per period discarded) divides
   the error of samples that are stamped to 32 us. The bridge stamps a sample on the GDO0 edge
   of the Enhanced ACK. A host simulation (refresh intervals of the commercial captures, 90 s

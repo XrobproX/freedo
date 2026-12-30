@@ -329,11 +329,20 @@ covers the Data frame of every third sample at the same phase. The bridge learns
 frames that it receives, for up to 16 senders, and trusts it after three frames in step. It forgets a
 sender after 20 periods with no frame.
 
-The bridge measures no drift. The commercial bridge divides the error of two
-samples at least 60 periods apart by the number of periods, with samples
-stamped to 32 us. Here a sample comes from the GDO0 edge of the Enhanced ACK,
-and a stamp that is a few ms off, divided by 60 periods and projected over a
-few hundred, moves the train off the sample. The device clocks measured in the commercial
+**Train phase.** A device misses the train about half of the time when its sample falls in a zone of
+about 700 us of the wake frame step (see `docs/PROTOCOL.md`, "Dead zone"). The guard grows with the age
+of the anchor, so without a correction each device meets that zone at fixed ages. An anchored train
+starts up to one step (4005 us) earlier, so that the predicted sample lands half a step from the
+middle of the zone. After an odd number of misses the target is 1.1 ms later, so an error of the
+prediction that hit the zone does not hit it again. The end of the train does not move. An SX1276
+gets no shift, because its step is not measured. `csl_steer.h` holds the arithmetic, and
+`firmware/test/csl_steer_test.cpp` tests it on the host.
+
+The prediction uses a drift estimate for each anchor: the mean of the recent errors of the
+Enhanced ACK samples, weighted by age. It leaves out anchors younger than 20 s and errors above
+640 us + 30 ppm. The estimate moves the phase only. The window keeps the whole guard on both sides
+of the grid of the anchor, because a stamp that is a few ms off gives a wrong estimate, and a
+window that follows it misses the sample. The device clocks measured in the commercial
 captures run within -6 to +18 ppm of the capture host, which the 30 ppm guard
 covers without an estimate.
 
@@ -591,10 +600,18 @@ backend derives the SX1276 settings from it. What differs:
   AFC and no preamble detector, 98 of 98 did. The bridge receives the Enhanced ACK in this way from a peer
   whose last one was at most -40 dBm. After a miss, the next job has the AGC on again.
 
+Some ESP32 boards have a 26 MHz crystal. The bootloader and the core of Arduino take every board for
+one with 40 MHz. All clocks then run slow, and the bridge answers at no baud rate that the host
+tries. The firmware measures the crystal at start and sets the clocks for 26 MHz when it finds one,
+see `crystal.h`. This does not depend on the radio.
+
 Status: tested on one board. The receive path ran against a live plant, with frames of up to 114
 bytes and the automatic calibration. Below about -90 dBm many frames have a bad CRC. The transmit
 path paired one valve (firmware 215.1) and wrote a zone setpoint to it. The output power is not
 measured.
+
+A second board, with a 26 MHz crystal, ran the installation, the receive path, the Wi-Fi link and an
+update over USB and over Wi-Fi. It transmitted nothing.
 
 ## Wi-Fi link
 

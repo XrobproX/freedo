@@ -42,6 +42,9 @@
 #include "freertos/task.h"
 #include "mbedtls/aes.h"
 
+#include "crystal.h"
+#include "csl_steer.h"
+
 // ---------------------------------------------------------------- board wiring
 
 // The CC1101 wiring. setup() replaces it when it finds an SX1276 board instead.
@@ -240,10 +243,9 @@ static const uint8_t RA_WAKE_CAP = 253;
 static const uint8_t CSL_ANCHORS = 16;
 // The guard grows with the time since the last refresh, for the clock error of
 // two crystals at 20 and 10 ppm. At half a period the train covers every sample
-// instant, as the bootstrap train does. There is no drift estimate: the
-// commercial one divides by 60 periods samples stamped to 32 us, and a stamp
-// error of a few ms here, divided the same way, moves a projection of some
-// hundred periods off the sample.
+// instant, as the bootstrap train does. The drift estimate of csl_steer.h does not
+// move or narrow this window: a late stamp makes the estimate wrong, and a window
+// that follows a wrong estimate misses the sample.
 static const uint64_t CSL_GUARD_PPM = 30;
 static const uint32_t CSL_GUARD_MAX_US = CSL_PERIOD_US / 2;
 
@@ -420,6 +422,7 @@ struct CslAnchor {
   uint8_t rssi;  // of the last Enhanced ACK, as the CC1101 encodes it
   uint64_t sampleUs;
   uint64_t refreshUs;
+  steer::Drift drift;
 };
 
 enum : uint8_t { BAD_WINDOW_ACK = 0, BAD_WINDOW_FOLLOW = 1 };
@@ -1551,7 +1554,8 @@ static int8_t anchorIndex(const uint8_t *shortAddr) {
 static void anchorStore(const uint8_t *shortAddr, const uint8_t *ack, uint8_t rssi, uint64_t stampUs) {
   uint16_t phase = (uint16_t)ack[21] | ((uint16_t)ack[22] << 8);
   int8_t idx = anchorIndex(shortAddr);
-  if (idx < 0) {
+  bool known = idx >= 0;
+  if (!known) {
     int8_t pick = -1;
     for (uint8_t i = 0; i < CSL_ANCHORS; i++) {
       if (!cslAnchors[i].valid) {
@@ -1568,6 +1572,7 @@ static void anchorStore(const uint8_t *shortAddr, const uint8_t *ack, uint8_t rs
     idx = pick;
   }
   CslAnchor *a = &cslAnchors[idx];
+  if (!known) a->drift = {};
   a->shortAddr[0] = shortAddr[0];
   a->shortAddr[1] = shortAddr[1];
   // A missed GDO0 edge leaves a stale timestamp.
@@ -1578,7 +1583,13 @@ static void anchorStore(const uint8_t *shortAddr, const uint8_t *ack, uint8_t rs
   // A phase of up to 21 s can exceed the uptime: the anchor then moves one
   // period forward, instead of an underflow to a sample that never comes.
   uint64_t back = ((uint64_t)phase * CSL_UNIT_US) % CSL_PERIOD_US;
-  a->sampleUs = (stampUs >= back) ? stampUs - back : stampUs + CSL_PERIOD_US - back;
+  uint64_t sampleUs = (stampUs >= back) ? stampUs - back : stampUs + CSL_PERIOD_US - back;
+  if (known && sampleUs > a->sampleUs) {
+    uint64_t age = sampleUs - a->sampleUs;
+    uint32_t periods = (uint32_t)((age + CSL_PERIOD_US / 2) / CSL_PERIOD_US);
+    steer::driftAdd(&a->drift, (int64_t)age - (int64_t)periods * CSL_PERIOD_US, periods);
+  }
+  a->sampleUs = sampleUs;
   a->refreshUs = stampUs;
   a->misses = 0;
   a->rssi = rssi;
@@ -1615,11 +1626,19 @@ static uint32_t anchorGuardUs(const CslAnchor *a, uint64_t sampleUs) {
   return (guard > CSL_GUARD_MAX_US) ? CSL_GUARD_MAX_US : (uint32_t)guard;
 }
 
-// The first sample that leaves the whole guard before it. A sample closer than
-// the guard would get a train that starts late, and a peer whose clock drifted
-// early would sample before it: the job waits one more period instead. It also waits when a
-// periodic broadcast of another device is due while the device listens.
-static uint64_t anchorNextSample(int8_t idx, uint64_t now, uint32_t *guardUs) {
+// How much earlier than the guard a train to this sample starts, see csl_steer.h. The step of the
+// wake frames is not measured on an SX1276.
+static uint32_t anchorShiftUs(const CslAnchor *a, uint64_t sampleUs, uint32_t guardUs) {
+  if (sx1276::active) return 0;
+  uint32_t ageS = (uint32_t)((sampleUs - a->sampleUs) / CSL_PERIOD_US);
+  return steer::shiftUs((int64_t)guardUs + steer::driftOffsetUs(&a->drift, ageS), (a->misses & 1) != 0);
+}
+
+// The train to the first sample that leaves the whole guard before it: its start, and the end of
+// its wake frames. A sample closer than the guard would get a train that starts late, and a peer
+// whose clock drifted early would sample before it: the job waits one more period instead. It also
+// waits when a periodic broadcast of another device is due while the device listens.
+static uint64_t anchorNextTrain(int8_t idx, uint64_t now, uint64_t *wakeEndUs) {
   const CslAnchor *a = &cslAnchors[idx];
   uint64_t sample = a->sampleUs;
   uint64_t earliest = now + CSL_SAMPLE_GUARD_US;
@@ -1628,14 +1647,15 @@ static uint64_t anchorNextSample(int8_t idx, uint64_t now, uint32_t *guardUs) {
   uint8_t skips = 0;
   for (;;) {
     uint32_t guard = anchorGuardUs(a, sample);
-    if (sample >= now + guard) {
+    uint32_t lead = guard + anchorShiftUs(a, sample, guard);
+    if (sample >= now + lead) {
       if (skips < BEACON_MAX_SKIP && beaconDue(sample - BEACON_BEFORE_US, sample + guard + BEACON_AFTER_US)) {
         skips++;
         sample += CSL_PERIOD_US;
         continue;
       }
-      *guardUs = guard;
-      return sample;
+      *wakeEndUs = sample + guard;
+      return sample - lead;
     }
     sample += CSL_PERIOD_US;
   }
@@ -2112,11 +2132,8 @@ static void cslStart(const CslJob *job) {
   } else {
     int8_t idx = anchorForJob(job);
     if (idx >= 0) {
-      uint32_t guardUs = 0;
-      uint64_t sample = anchorNextSample(idx, now, &guardUs);
       txn.anchored = true;
-      txn.startUs = sample - guardUs;
-      txn.wakeEndUs = sample + guardUs;
+      txn.startUs = anchorNextTrain(idx, now, &txn.wakeEndUs);
     } else {
       txn.startUs = now;
       txn.wakeEndUs = now + CSL_BOOTSTRAP_US;
@@ -2150,8 +2167,8 @@ static bool cslScheduleNext() {
     int8_t idx = anchorForJob(job);
     uint64_t start = now;
     if (idx >= 0) {
-      uint32_t guardUs = 0;
-      start = anchorNextSample(idx, now, &guardUs) - guardUs;
+      uint64_t wakeEndUs = 0;
+      start = anchorNextTrain(idx, now, &wakeEndUs);
     } else if ((job->flags & CSL_FLAG_BOOTSTRAP) == 0) {
       memset(&txn, 0, sizeof(txn));
       txn.active = true;
@@ -3186,6 +3203,7 @@ static void radioStart() {
 }
 
 void setup() {
+  crystal::begin();
   Serial.setRxBufferSize(SERIAL_RX_BUF);
   Serial.setTxBufferSize(SERIAL_TX_BUF);
   // The core clocks a UART at 250000 baud or less from the 1 MHz reference tick. At 230400 the
