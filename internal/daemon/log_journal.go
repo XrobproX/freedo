@@ -271,6 +271,11 @@ func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in := d.inst.Load()
+	hide, err := logHideNames(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	zones, err := logZones(r, in)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -295,6 +300,13 @@ func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
 	if len(zones) > 0 {
 		lines = newZoneFilter(in).keep(lines, zones)
 	}
+	if hide && in != nil {
+		// After the filter, which knows a device by its name.
+		names := newNameHider(in)
+		for i := range lines {
+			lines[i] = names.replaceNames(lines[i])
+		}
+	}
 	views, _ := nodes.([]tado.ValveView)
 	h := w.Header()
 	h.Set("Content-Type", "text/plain; charset=utf-8")
@@ -302,7 +314,7 @@ func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	out := bufio.NewWriter(w)
 	defer out.Flush()
-	d.writeLogHead(out, views)
+	d.writeLogHead(out, views, hide)
 	fmt.Fprintf(out, "\nLogs: %s to %s, %d lines\n",
 		from.Local().Format(journalStamp), to.Local().Format(journalStamp+" (UTC-07:00)"), len(lines))
 	if len(zones) > 0 {
@@ -321,7 +333,7 @@ func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (d *daemon) writeLogHead(w io.Writer, views []tado.ValveView) {
+func (d *daemon) writeLogHead(w io.Writer, views []tado.ValveView, hide bool) {
 	banner := "none"
 	if b := liveBanner.Load(); b != nil {
 		banner = *b
@@ -353,7 +365,7 @@ func (d *daemon) writeLogHead(w io.Writer, views []tado.ValveView) {
 		for i := range in.Zones {
 			z := &in.Zones[i]
 			name := z.Name
-			if !neutralName(name) {
+			if hide || !neutralName(name) {
 				name = "room-" + strconv.Itoa(z.Number)
 			}
 			members, _ := in.ZoneMembers(z.Number)
@@ -387,6 +399,17 @@ func logPeriod(r *http.Request, now time.Time) (from, to time.Time, err error) {
 		return from, to, errors.New("from must be before to")
 	}
 	return from, to, nil
+}
+
+// logHideNames reads names. keep is the default, and hide replaces the neutral names too.
+func logHideNames(r *http.Request) (bool, error) {
+	switch s := r.URL.Query().Get("names"); s {
+	case "", "keep":
+		return false, nil
+	case "hide":
+		return true, nil
+	}
+	return false, errors.New("names: want keep or hide")
 }
 
 // logZones reads the zone numbers of zones, such as 2,5. None means every room.

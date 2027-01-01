@@ -27,10 +27,11 @@ describe('the period of the log', () => {
 			return new Response('text', { headers: { 'Content-Disposition': 'attachment; filename="freedo-log-1.txt"' } });
 		}) as unknown as typeof fetch;
 		const choice = { from: new Date(0), to: new Date(60_000) };
-		const file = await exportLog({ ...choice, zones: [2, 5] }, { base: 'http://daemon/', fetch: fetchStub });
+		const file = await exportLog({ ...choice, zones: [2, 5], hideNames: true }, { base: 'http://daemon/', fetch: fetchStub });
 		await exportLog({ ...choice, zones: [] }, { base: 'http://daemon/', fetch: fetchStub });
 		expect(file).toEqual({ name: 'freedo-log-1.txt', text: 'text' });
 		expect(seen[0]).toContain('zones=2%2C5');
-		expect(seen[1]).not.toContain('zones');
+		expect(seen[0]).toContain('names=hide');
+		expect(seen[1]).not.toMatch(/zones|names/);
 	});
 });

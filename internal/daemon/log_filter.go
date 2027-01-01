@@ -80,3 +80,29 @@ func (f *zoneFilter) zonesOf(line string) []int {
 	}
 	return zones
 }
+
+// newNameHider returns a cleaner that replaces every name of the installation,
+// also one that says only what a room is. The label of a device goes too: it
+// often holds the name of its room.
+func newNameHider(in *tado.Install) *logCleaner {
+	c := newLogCleaner()
+	for i := range in.Circuits {
+		c.add(in.Circuits[i].Name, "circuit-"+strconv.Itoa(in.Circuits[i].ID))
+	}
+	for i := range in.Zones {
+		c.add(in.Zones[i].Name, "room-"+strconv.Itoa(in.Zones[i].Number))
+	}
+	labels := map[string]string{}
+	for i := range in.Devices {
+		dev := &in.Devices[i]
+		mark := "device-" + dev.Short()
+		// A label of two devices does not say which one the line means.
+		if other := labels[dev.Label]; other != "" {
+			mark = other + "/" + mark
+		}
+		labels[dev.Label] = mark
+		c.add(dev.Label, mark)
+	}
+	c.sort()
+	return c
+}

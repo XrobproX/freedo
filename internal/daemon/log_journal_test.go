@@ -280,7 +280,7 @@ func TestLogExport(t *testing.T) {
 	if strings.Contains(body, strconv.FormatUint(uint64(in.HomeID), 10)) {
 		t.Error("the export holds the home id")
 	}
-	for _, q := range []string{"?from=x", "?to=yesterday", "?from=2026-01-02T00:00:00Z&to=2026-01-01T00:00:00Z", "?zones=x", "?zones=999"} {
+	for _, q := range []string{"?from=x", "?to=yesterday", "?from=2026-01-02T00:00:00Z&to=2026-01-01T00:00:00Z", "?zones=x", "?zones=999", "?names=x"} {
 		if got := get(q).Code; got != http.StatusBadRequest {
 			t.Errorf("%s: %d, want 400", q, got)
 		}
@@ -347,6 +347,29 @@ func TestLogExportPeriodAndZones(t *testing.T) {
 	}
 	if health, _ := a.d.healthBase(); health["logSinceUnix"] != at.Unix() {
 		t.Errorf("logSinceUnix = %v, want %d", health["logSinceUnix"], at.Unix())
+	}
+}
+
+func TestLogExportHidesNames(t *testing.T) {
+	a := newInstallAPI(t)
+	in := cleanInstall()
+	in.Zones[1].Members = []string{"2bb0112233c51b00"}
+	a.d.inst.Store(in)
+	a.d.journal = newTestJournal(t)
+	a.d.journal.note("csl follow: node=Heizkörper Wohnzimmer rechts request=x")
+	a.d.journal.close()
+	get := func(q string) string {
+		rec := httptest.NewRecorder()
+		a.d.mux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/log/export"+q, nil))
+		return rec.Body.String()
+	}
+	if body := get(""); strings.Count(body, "Wohnzimmer") != 2 {
+		t.Errorf("a neutral name is gone without the option:\n%s", body)
+	}
+	body := get("?names=hide&zones=2")
+	if strings.Contains(body, "Wohnzimmer") || !strings.Contains(body, `zone 2 "room-2"`) ||
+		!strings.Contains(body, "node=device-"+in.Devices[1].Short()+" request") {
+		t.Errorf("the option leaves a name or drops the line:\n%s", body)
 	}
 }
 

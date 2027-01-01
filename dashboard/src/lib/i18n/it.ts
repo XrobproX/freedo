@@ -557,6 +557,7 @@ export const it: Record<Key, string> = {
 	'settings.log.order': 'L’inizio deve precedere la fine.',
 	'settings.log.room': 'Stanza',
 	'settings.log.allRooms': 'Tutte le stanze',
+	'settings.log.hideNames': 'Sostituisci i nomi di stanze e dispositivi',
 	'settings.log.general': 'Le righe senza stanza, come un riavvio, restano sempre.',
 	'settings.log.preview': 'Anteprima',
 	'settings.log.download': 'Scarica',

@@ -13,6 +13,7 @@
 	let to = $state(start.to);
 	/** The number of the chosen room, empty for all. */
 	let room = $state('');
+	let hideNames = $state(false);
 	const zones = $derived(room === '' ? [] : [Number(room)]);
 	const rooms = $derived(data.zones?.declared ?? []);
 	const period = $derived(logPeriod(from, to));
@@ -26,11 +27,11 @@
 		busy = true;
 		failure = null;
 		file = null;
-		const asked = JSON.stringify([period, zones]);
+		const asked = JSON.stringify([period, zones, hideNames]);
 		try {
-			const result = await exportLog({ ...period, zones }, { token: () => auth.token });
+			const result = await exportLog({ ...period, zones, hideNames }, { token: () => auth.token });
 			// A choice that changed while the log loaded would not match the text.
-			if (asked === JSON.stringify([period, zones])) file = result;
+			if (asked === JSON.stringify([period, zones, hideNames])) file = result;
 		} catch (error) {
 			const why = refusal(error);
 			failure =
@@ -92,6 +93,10 @@
 	{#if !period}
 		<p class="notice tone-warning" role="alert"><Icon name="warning" /><span>{t('settings.log.order')}</span></p>
 	{/if}
+	<label class="check">
+		<input type="checkbox" bind:checked={hideNames} onchange={() => (file = null)} data-testid="log-hide-names" />
+		{t('settings.log.hideNames')}
+	</label>
 	{#if since}
 		<p class="note">{t('settings.log.since', { time: fmt.dateTime(since * 1000) })}</p>
 	{/if}

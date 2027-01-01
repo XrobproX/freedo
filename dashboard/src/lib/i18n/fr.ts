@@ -557,6 +557,7 @@ export const fr: Record<Key, string> = {
 	'settings.log.order': 'Le début doit précéder la fin.',
 	'settings.log.room': 'Pièce',
 	'settings.log.allRooms': 'Toutes les pièces',
+	'settings.log.hideNames': 'Remplacer les noms des pièces et des appareils',
 	'settings.log.general': 'Les lignes sans pièce, comme un redémarrage, restent toujours.',
 	'settings.log.preview': 'Aperçu',
 	'settings.log.download': 'Télécharger',

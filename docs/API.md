@@ -1824,13 +1824,14 @@ answers `409`.
 |---|---|
 | `from`, `to` | The period, RFC 3339. Without `to` it ends now, and without `from` it is one day long. |
 | `zones` | Zone numbers such as `2,5`. Without it the text holds every room. |
+| `names` | `hide` replaces every name of a room, a device and a circuit, also a plain one such as "Kitchen". `keep` is the default. |
 
 A wrong value, a period that ends before it starts and an unknown zone get `400`. `logSinceUnix` of
 `GET /api/health` is the time of the first stored line.
 
 `zones` leaves out the lines that name only other rooms or their devices. A line that names no room
 stays, for example a restart or a fault of the bridge, because it can be the cause. So does a line with a
-device name that the installation no longer has. The head says which rooms the text holds and how many
+device name that the installation no longer has, and `names=hide` leaves such an old plain name in. The head says which rooms the text holds and how many
 lines are left out.
 
 The head follows the fields of the bug report template: the version, how freedo runs, the bridge

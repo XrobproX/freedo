@@ -557,6 +557,7 @@ export const de: Record<Key, string> = {
 	'settings.log.order': 'Der Anfang muss vor dem Ende liegen.',
 	'settings.log.room': 'Raum',
 	'settings.log.allRooms': 'Alle Räume',
+	'settings.log.hideNames': 'Raum- und Gerätenamen ersetzen',
 	'settings.log.general': 'Zeilen ohne Raum, etwa ein Neustart, bleiben immer drin.',
 	'settings.log.preview': 'Vorschau',
 	'settings.log.download': 'Herunterladen',
