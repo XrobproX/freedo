@@ -31,10 +31,10 @@ const FALLBACK_NAME = 'freedo-state.db';
 const TRANSFER_TIMEOUT_MS = 60_000;
 
 /** The file name of a Content-Disposition header, without any folder part. */
-export function fileName(disposition: string | null): string {
+export function fileName(disposition: string | null, fallback = FALLBACK_NAME): string {
 	const match = /filename="([^"]+)"/.exec(disposition ?? '');
 	const name = match?.[1]?.split(/[\\/]/).pop()?.trim();
-	return name ? name : FALLBACK_NAME;
+	return name ? name : fallback;
 }
 
 async function call(path: string, init: RequestInit, options: BackupOptions): Promise<Response> {
@@ -68,6 +68,29 @@ async function call(path: string, init: RequestInit, options: BackupOptions): Pr
 export async function exportState(options: BackupOptions = {}): Promise<BackupFile> {
 	const response = await call('state/export', { method: 'GET' }, options);
 	return { name: fileName(response.headers.get('Content-Disposition')), blob: await response.blob() };
+}
+
+export interface LogFile {
+	name: string;
+	text: string;
+}
+
+/** What of the log to read. No zone means every room. */
+export interface LogChoice {
+	from: Date;
+	to: Date;
+	zones: number[];
+	/** Replaces the plain names of rooms and devices too. */
+	hideNames?: boolean;
+}
+
+/** Reads the log without private data, for a public issue. It has the access rules of the backup. */
+export async function exportLog(choice: LogChoice, options: BackupOptions = {}): Promise<LogFile> {
+	const query = new URLSearchParams({ from: choice.from.toISOString(), to: choice.to.toISOString() });
+	if (choice.zones.length > 0) query.set('zones', choice.zones.join(','));
+	if (choice.hideNames) query.set('names', 'hide');
+	const response = await call('log/export?' + query, { method: 'GET' }, options);
+	return { name: fileName(response.headers.get('Content-Disposition'), 'freedo-log.txt'), text: await response.text() };
 }
 
 /** Sends a backup file. The daemon checks it, keeps its current state as a copy and restarts on the file. */

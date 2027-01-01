@@ -41,6 +41,7 @@ firmware/*/build/
 /.tmp-check/
 /.tmp-race/
 /*.log
+/freedo-log.txt*
 /freedo-state.db
 /freedo-state.db-wal
 /freedo-state.db-shm

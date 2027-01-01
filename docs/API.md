@@ -266,6 +266,14 @@ See [Statistics](#statistics).
 
 See [State export and import](#state-export-and-import).
 
+### Log export
+
+| Route | Purpose |
+|---|---|
+| `GET /api/log/export` | Download the log of the daemon without private data, as text. |
+
+See [Log for a report](#log-for-a-report).
+
 ### Debug
 
 `--debug-api` or `debug_api: true` enables these routes. They decrypt any frame that a
@@ -1706,7 +1714,7 @@ without the token:
 | Home Assistant does not answer in 5 seconds, or its answer is not usable. | `503` |
 | The request comes from another address, with or without the header. | `401` |
 
-The two pairs, with `POST /api/radio/calibrate`, are in `internal/daemon/ingress_admin_routes.json`. See
+The two pairs, with `GET /api/log/export` and `POST /api/radio/calibrate`, are in `internal/daemon/ingress_admin_routes.json`. See
 [SECURITY.md](../SECURITY.md#backup-home-assistant-administrators-only).
 
 `GET /api/state/export` answers with one SQLite file. The daemon first saves its state, then writes
@@ -1809,3 +1817,41 @@ The log also keeps some events that the daemon handled, for diagnosis: `auth-acc
 
 Remove or replace serial numbers and the home id before you attach the log to a report. The
 file only grows. Rotate or delete it from time to time.
+
+## Log for a report
+
+`GET /api/log/export` answers with one text that can go into a public issue. The route has the access
+rules of the [state export](#state-export-and-import). A daemon that could not open its log file
+answers `409`.
+
+| Parameter | Meaning |
+|---|---|
+| `from`, `to` | The period, RFC 3339. Without `to` it ends now, and without `from` it is one day long. |
+| `zones` | Zone numbers such as `2,5`. Without it the text holds every room. |
+| `names` | `hide` replaces every name of a room, a device and a circuit, also a plain one such as "Kitchen". `keep` is the default. |
+
+A wrong value, a period that ends before it starts and an unknown zone get `400`. `logSinceUnix` of
+`GET /api/health` is the time of the first stored line.
+
+`zones` leaves out the lines that name only other rooms or their devices. A line that names no room
+stays, for example a restart or a fault of the bridge, because it can be the cause. So does a line with a
+device name that the installation no longer has, and `names=hide` leaves such an old plain name in. The head says which rooms the text holds and how many
+lines are left out.
+
+The head follows the fields of the bug report template: the version, how freedo runs, the bridge
+firmware, and the type and the firmware of each device. The log lines follow.
+
+The daemon removes the private data when it writes a line, so the file on disk holds none either:
+
+| Data | In the text |
+|---|---|
+| Serial number | `serial-<short id>`, or `[serial]` for a device that is not in the installation |
+| EUI | `[eui-<short id>]`, or `[id]` |
+| Home id, IP or network address, user of Home Assistant | `[home]`, `[address]`, `[user]` |
+| API token, bridge key, every hexadecimal value of 16 digits or more | `[secret]`, `[id]` |
+| Raw head of a frame | `[frame]` |
+| Name of a room, a device, a circuit, a preset or a sensor | kept when it holds only words such as "Kitchen" or "Radiator left", else `room-<zone>`, `device-<short id>`, `circuit-<id>` or `[name]` |
+| A line of a form that the daemon does not know | left out, and the head counts it |
+
+The short id of a device, the times and the temperatures stay. They can tell when somebody is at
+home, so read the text before you share it.

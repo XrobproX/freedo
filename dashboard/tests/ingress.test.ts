@@ -175,6 +175,7 @@ const TOKEN_ONLY = [
 	'POST /api/debug/decrypt',
 	'GET /api/state/export',
 	'POST /api/state/import',
+	'GET /api/log/export',
 	'POST /api/bridge/firmware',
 	'GET /api/bridge/firmware/image',
 	'POST /api/bridge/link',

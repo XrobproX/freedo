@@ -605,6 +605,22 @@
 			<p class="note secret" data-testid="backup-secret"><Icon name="lock" size={14} /><span>{t('settings.backup.secret')}</span></p>
 		</section>
 
+		<section class="section" aria-labelledby="diagnostics-title" data-testid="diagnostics">
+			<div class="section-head"><h2 id="diagnostics-title">{t('settings.diagnostics')}</h2></div>
+			<ul class="list">
+				<li>
+					<a class="list-row" href={resolve('/log')}>
+						<span class="disc"><Icon name="download" size={18} /></span>
+						<span class="list-main">
+							<span class="list-label">{t('settings.log')}</span>
+							<span class="list-sub">{t('settings.log.sub')}</span>
+						</span>
+						{@render chevron()}
+					</a>
+				</li>
+			</ul>
+		</section>
+
 		<section class="section" aria-labelledby="token-title">
 			<div class="section-head"><h2 id="token-title">{t('settings.access')}</h2></div>
 			<ul class="list">

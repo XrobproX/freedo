@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError, linkBridge, recalibrate, setInterfaceModule, updateBridge } from '../src/lib/api.ts';
 import { cloudLogin, endCloudLogin, importCloudRooms, readCloudHome, startCloudLogin } from '../src/lib/cloudimport.ts';
-import { bridgeImage, exportState, fileName, importState, refusal, waitForRestart } from '../src/lib/backup.ts';
+import { bridgeImage, exportLog, exportState, fileName, importState, refusal, waitForRestart } from '../src/lib/backup.ts';
 import adminRoutes from '../../internal/daemon/ingress_admin_routes.json';
 import routes from '../../internal/daemon/ingress_routes.json';
 
@@ -83,6 +83,7 @@ describe('the backup calls', () => {
 		await exportState({ base: 'http://daemon/', fetch: fetchStub });
 		await importState(new Blob(['x']), { base: 'http://daemon/', fetch: fetchStub });
 		await recalibrate({ base: 'http://daemon/', fetch: fetchStub });
+		await exportLog({ from: new Date(0), to: new Date(1), zones: [2] }, { base: 'http://daemon/', fetch: fetchStub });
 		await updateBridge({ base: 'http://daemon/', fetch: fetchStub });
 		await bridgeImage({ base: 'http://daemon/', fetch: fetchStub });
 		await linkBridge({ address: '192.0.2.10', key: '00' }, { base: 'http://daemon/', fetch: fetchStub });
@@ -97,6 +98,7 @@ describe('the backup calls', () => {
 		expect(adminRoutes).toEqual([
 			'GET /api/state/export',
 			'POST /api/state/import',
+			'GET /api/log/export',
 			'POST /api/radio/calibrate',
 			'POST /api/bridge/firmware',
 			'GET /api/bridge/firmware/image',
