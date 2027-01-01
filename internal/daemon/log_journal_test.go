@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -184,11 +185,11 @@ func TestLogJournalStoresCleanLines(t *testing.T) {
 	if strings.Contains(string(raw), "Anna") {
 		t.Errorf("the file holds a name: %s", raw)
 	}
-	lines, withheld, err := j.since(time.Now().Add(-time.Hour))
+	lines, withheld, err := j.between(time.Now().Add(-time.Hour), time.Now())
 	if err != nil || len(lines) != 2 || withheld != 1 || !strings.HasSuffix(lines[1], "freedo: stops: terminated") {
-		t.Errorf("since = %q, %d, %v", lines, withheld, err)
+		t.Errorf("between = %q, %d, %v", lines, withheld, err)
 	}
-	if lines, _, _ := j.since(time.Now().Add(time.Hour)); len(lines) != 0 {
+	if lines, _, _ := j.between(time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)); len(lines) != 0 {
 		t.Errorf("lines before the period: %q", lines)
 	}
 	if info, _ := os.Stat(j.path); info.Mode().Perm() != 0o600 {
@@ -216,7 +217,10 @@ func TestLogJournalIsBounded(t *testing.T) {
 	if len(files) != journalSegments || total > journalSegments*1100 {
 		t.Errorf("%d files, %d bytes", len(files), total)
 	}
-	lines, _, err := j.since(time.Now().Add(-time.Hour))
+	lines, _, err := j.between(time.Now().Add(-time.Hour), time.Now())
+	if at := j.oldest.Load(); at == 0 {
+		t.Error("the journal does not know its oldest line")
+	}
 	if err != nil || len(lines) == 0 || !strings.HasSuffix(lines[len(lines)-1], " 499") {
 		t.Errorf("the newest line is not the last: %v, %d lines", err, len(lines))
 	}
@@ -261,9 +265,9 @@ func TestLogExport(t *testing.T) {
 		a.d.journal.note("device %s (%s) %s: x", in.Devices[i].Serial, in.Devices[i].Label, in.Devices[i].EUI)
 	}
 	a.d.journal.close()
-	rec := get("?hours=6")
+	rec := get("")
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.HasPrefix(body, "freedo version: ") || !strings.Contains(body, "the last 6 h") {
+	if rec.Code != http.StatusOK || !strings.HasPrefix(body, "freedo version: ") || !strings.Contains(body, "\nLogs: ") {
 		t.Fatalf("export: %d %s", rec.Code, body)
 	}
 	for i := range in.Devices {
@@ -276,10 +280,73 @@ func TestLogExport(t *testing.T) {
 	if strings.Contains(body, strconv.FormatUint(uint64(in.HomeID), 10)) {
 		t.Error("the export holds the home id")
 	}
-	for _, q := range []string{"?hours=0", "?hours=x", "?hours=169"} {
+	for _, q := range []string{"?from=x", "?to=yesterday", "?from=2026-01-02T00:00:00Z&to=2026-01-01T00:00:00Z", "?zones=x", "?zones=999"} {
 		if got := get(q).Code; got != http.StatusBadRequest {
 			t.Errorf("%s: %d, want 400", q, got)
 		}
+	}
+}
+
+func TestZoneFilter(t *testing.T) {
+	in := cleanInstall()
+	// Invented devices: two in zone 2, one in zone 1. The last one has no room.
+	in.Devices = append(in.Devices, tado.Device{Kind: tado.KindValve, EUI: "3cc0112233c51b00", Label: "Heizkörper Wohnzimmer"},
+		tado.Device{Kind: tado.KindValve, EUI: "4dd0112233c51b00", Label: "Heizung Flur"})
+	in.Zones[0].Members = []string{cleanWire}
+	in.Zones[1].Members = []string{"2bb0112233c51b00", "3cc0112233c51b00"}
+	one, two := in.Devices[0].Short(), in.Devices[1].Short()
+	f := newZoneFilter(in)
+	for _, tc := range []struct {
+		line string
+		keep bool
+	}{
+		{"zone 2 queued rewrite", true},
+		{"zone 1 queued rewrite", false},
+		{"zone 22 queued rewrite", false},
+		{"zones [1 2]: the release waits", true},
+		{"zones [1 3]: the release waits", false},
+		{"freedo: stops: terminated", true},
+		{"rx autoack: serial link fault", true},
+		{"csl follow: node=Heizkörper Wohnzimmer rechts request=unavailable", true},
+		{"csl follow: node=Heizkörper Wohnzimmer request=unavailable", true},
+		{"csl follow: node=device-" + one + " request=unavailable", false},
+		{"csl tx: node=? short=" + one + " queue=false", false},
+		{"csl tx: node=? short=" + two + " queue=false", true},
+		{"csl follow: node=An old name request=unavailable", true},
+		{"csl follow: node=Heizung Flur request=unavailable", true},
+		{"csl tx: reason=\"coap-ack 2.04 h/[home]/z/1/act\" mid=" + two, false},
+		{"bridge: answer mid=" + one, true},
+		{"csl tx: node=Heizkörper Wohnzimmer reason=\"device-" + one + "->Heizkörper Wohnzimmer\"", true},
+		{"daemon: 10 devices, 8 zones", true},
+	} {
+		if got := len(f.keep([]string{tc.line}, []int{2})) == 1; got != tc.keep {
+			t.Errorf("%q: kept = %v, want %v", tc.line, got, tc.keep)
+		}
+	}
+}
+
+func TestLogExportPeriodAndZones(t *testing.T) {
+	a := newInstallAPI(t)
+	a.d.journal = newTestJournal(t)
+	a.d.inst.Store(cleanInstall())
+	zone := 1
+	at := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	for i, text := range []string{"before", "first", "last", "after"} {
+		a.d.journal.put(at.Add(time.Duration(i)*time.Minute).Format(journalStamp) + " zone " + strconv.Itoa(zone) + " " + text)
+	}
+	a.d.journal.put(at.Add(90*time.Second).Format(journalStamp) + " zone 9999 other")
+	a.d.journal.close()
+	q := url.Values{"from": {at.Add(time.Minute).UTC().Format(time.RFC3339)}, "to": {at.Add(2 * time.Minute).UTC().Format(time.RFC3339)}, "zones": {strconv.Itoa(zone)}}
+	rec := httptest.NewRecorder()
+	a.d.mux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/log/export?"+q.Encode(), nil))
+	body := rec.Body.String()
+	for text, want := range map[string]bool{" before": false, " first": true, " last": true, " after": false, "9999": false, "1 lines of other rooms left out": true} {
+		if strings.Contains(body, text) != want {
+			t.Errorf("the export holds %q: want %v\n%s", text, want, body)
+		}
+	}
+	if health, _ := a.d.healthBase(); health["logSinceUnix"] != at.Unix() {
+		t.Errorf("logSinceUnix = %v, want %d", health["logSinceUnix"], at.Unix())
 	}
 }
 

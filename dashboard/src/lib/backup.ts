@@ -75,9 +75,18 @@ export interface LogFile {
 	text: string;
 }
 
+/** What of the log to read. No zone means every room. */
+export interface LogChoice {
+	from: Date;
+	to: Date;
+	zones: number[];
+}
+
 /** Reads the log without private data, for a public issue. It has the access rules of the backup. */
-export async function exportLog(hours: number, options: BackupOptions = {}): Promise<LogFile> {
-	const response = await call('log/export?hours=' + hours, { method: 'GET' }, options);
+export async function exportLog(choice: LogChoice, options: BackupOptions = {}): Promise<LogFile> {
+	const query = new URLSearchParams({ from: choice.from.toISOString(), to: choice.to.toISOString() });
+	if (choice.zones.length > 0) query.set('zones', choice.zones.join(','));
+	const response = await call('log/export?' + query, { method: 'GET' }, options);
 	return { name: fileName(response.headers.get('Content-Disposition'), 'freedo-log.txt'), text: await response.text() };
 }
 

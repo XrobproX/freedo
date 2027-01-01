@@ -1,29 +1,57 @@
 <script lang="ts">
 	import { auth } from './auth.svelte.ts';
 	import { exportLog, refusal, type LogFile } from './backup.ts';
-	import { t } from './i18n.svelte.ts';
+	import { data } from './data.svelte.ts';
+	import { fmt, t } from './i18n.svelte.ts';
 	import Icon from './Icon.svelte';
+	import { logPeriod, recent } from './logperiod.ts';
 	import { toasts } from './toast.svelte.ts';
 
 	const periods = [6, 24, 48];
-	let hours = $state(24);
+	const start = recent(24, new Date());
+	let from = $state(start.from);
+	let to = $state(start.to);
+	/** The quick choice that filled the fields, null after a change by hand. */
+	let hours = $state<number | null>(24);
+	let zones = $state<number[]>([]);
+	const rooms = $derived(data.zones?.declared ?? []);
+	const period = $derived(logPeriod(from, to));
+	const since = $derived(data.health?.logSinceUnix);
 	let busy = $state(false);
 	let failure = $state<string | null>(null);
 	let file = $state<LogFile | null>(null);
 
 	function choose(value: number) {
+		({ from, to } = recent(value, new Date()));
 		hours = value;
 		file = null;
 	}
 
+	function edited() {
+		hours = null;
+		file = null;
+	}
+
+	function toggle(zone: number) {
+		zones = zones.includes(zone) ? zones.filter((n) => n !== zone) : [...zones, zone].sort((a, b) => a - b);
+		file = null;
+	}
+
+	function allRooms() {
+		zones = [];
+		file = null;
+	}
+
 	async function preview() {
+		if (!period) return;
 		busy = true;
 		failure = null;
 		file = null;
-		const asked = hours;
+		const asked = JSON.stringify([period, zones]);
 		try {
-			const result = await exportLog(asked, { token: () => auth.token });
-			if (asked === hours) file = result;
+			const result = await exportLog({ ...period, zones }, { token: () => auth.token });
+			// A choice that changed while the log loaded would not match the text.
+			if (asked === JSON.stringify([period, zones])) file = result;
 		} catch (error) {
 			const why = refusal(error);
 			failure =
@@ -63,16 +91,44 @@
 	<fieldset>
 		<legend class="sr-only">{t('settings.log.period')}</legend>
 		<div class="segmented">
-			{#each periods as period (period)}
+			{#each periods as n (n)}
 				<label>
-					<input type="radio" name="log-period" checked={hours === period} onchange={() => choose(period)} />
-					{t('settings.log.hours', { n: period })}
+					<input type="radio" name="log-period" checked={hours === n} onchange={() => choose(n)} />
+					{t('settings.log.hours', { n })}
 				</label>
 			{/each}
 		</div>
 	</fieldset>
+	<div class="range">
+		<label class="field">
+			<span>{t('settings.log.from')}</span>
+			<input class="input num" type="datetime-local" bind:value={from} oninput={edited} aria-invalid={!period} data-testid="log-from" />
+		</label>
+		<label class="field">
+			<span>{t('settings.log.to')}</span>
+			<input class="input num" type="datetime-local" bind:value={to} oninput={edited} aria-invalid={!period} data-testid="log-to" />
+		</label>
+	</div>
+	{#if !period}
+		<p class="notice tone-warning" role="alert"><Icon name="warning" /><span>{t('settings.log.order')}</span></p>
+	{/if}
+	{#if since}
+		<p class="note">{t('settings.log.since', { time: fmt.dateTime(since * 1000) })}</p>
+	{/if}
+	{#if rooms.length > 0}
+		<fieldset data-testid="log-rooms">
+			<legend>{t('settings.log.rooms')}</legend>
+			<div class="rooms">
+				<label class="check"><input type="checkbox" checked={zones.length === 0} onchange={(e) => { allRooms(); e.currentTarget.checked = true; }} />{t('settings.log.allRooms')}</label>
+				{#each rooms as room (room.number)}
+					<label class="check"><input type="checkbox" checked={zones.includes(room.number)} onchange={() => toggle(room.number)} />{room.name}</label>
+				{/each}
+			</div>
+		</fieldset>
+		{#if zones.length > 0}<p class="note">{t('settings.log.general')}</p>{/if}
+	{/if}
 	<div class="actions">
-		<button class="btn" type="button" onclick={preview} disabled={busy}>{busy ? t('state.loading') : t('settings.log.preview')}</button>
+		<button class="btn" type="button" onclick={preview} disabled={busy || !period}>{busy ? t('state.loading') : t('settings.log.preview')}</button>
 		{#if file}
 			<button class="btn primary" type="button" onclick={download}>{t('settings.log.download')}</button>
 		{/if}
@@ -100,6 +156,31 @@
 		display: grid;
 		justify-self: stretch;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+
+	legend {
+		padding: 0 0.25rem;
+		color: var(--text-muted);
+		font-size: var(--text-small-size);
+		font-weight: var(--weight-medium);
+	}
+
+	.range {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+		gap: 0.5rem;
+	}
+
+	.range .input {
+		width: 100%;
+		min-width: 0;
+	}
+
+	.rooms {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0 1.25rem;
+		padding: 0 0.25rem;
 	}
 
 	.actions {

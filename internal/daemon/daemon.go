@@ -2610,6 +2610,11 @@ func (d *daemon) healthBase() (map[string]any, bool) {
 		"rxQueue":   len(d.radio.Frames()),
 		"taps":      d.tapCount(),
 	}
+	if d.journal != nil {
+		if at := d.journal.oldest.Load(); at > 0 {
+			health["logSinceUnix"] = at
+		}
+	}
 	if radioErr != nil {
 		health["radioError"] = radioErr.Error()
 	}

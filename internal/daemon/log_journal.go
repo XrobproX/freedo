@@ -32,8 +32,7 @@ const (
 
 	journalCloseBudget = 500 * time.Millisecond
 
-	logExportHours    = 24
-	logExportMaxHours = 7 * 24
+	logExportPeriod = 24 * time.Hour
 )
 
 // logJournal takes the output of the standard logger. Write cleans the line and
@@ -50,6 +49,8 @@ type logJournal struct {
 	done  chan struct{}
 	once  sync.Once
 	lost  atomic.Uint64
+	// oldest is the unix time of the first stored line, 0 with none.
+	oldest atomic.Int64
 
 	// mu orders the writes and the rotation against an export.
 	mu   sync.Mutex
@@ -81,6 +82,7 @@ func (j *logJournal) open() error {
 		return err
 	}
 	j.f, j.size = f, info.Size()
+	j.findOldest()
 	return nil
 }
 
@@ -154,6 +156,30 @@ func (j *logJournal) append(line string) {
 	if err != nil {
 		j.lost.Add(1)
 	}
+	if j.oldest.Load() == 0 {
+		j.findOldest()
+	}
+}
+
+// findOldest reads the time of the first line of the oldest file.
+func (j *logJournal) findOldest() {
+	for i := journalSegments - 1; i >= 0; i-- {
+		f, err := os.Open(j.name(i))
+		if err != nil {
+			continue
+		}
+		stamp := make([]byte, len(journalStamp))
+		_, err = io.ReadFull(f, stamp)
+		f.Close()
+		if err != nil {
+			continue
+		}
+		if at, err := time.ParseInLocation(journalStamp, string(stamp), time.Local); err == nil {
+			j.oldest.Store(at.Unix())
+			return
+		}
+	}
+	j.oldest.Store(0)
 }
 
 // rotate moves each file one place back and drops the oldest one.
@@ -166,6 +192,7 @@ func (j *logJournal) rotate() {
 	for i := journalSegments - 1; i > 0; i-- {
 		_ = os.Rename(j.name(i-1), j.name(i))
 	}
+	j.findOldest()
 }
 
 // name is the file of one segment. 0 is the one that takes the writes.
@@ -188,11 +215,12 @@ func (j *logJournal) close() {
 	}
 }
 
-// since returns the stored lines from a time on, and how many of them are withheld.
+// between returns the stored lines of a period, both ends included, and how many of
+// them are withheld.
 // The cleaner runs once more: a file of an older build can hold what a newer
 // build removes.
-func (j *logJournal) since(from time.Time) (lines []string, withheld int, err error) {
-	stored, err := j.read(from)
+func (j *logJournal) between(from, to time.Time) (lines []string, withheld int, err error) {
+	stored, err := j.read(from, to)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -207,8 +235,8 @@ func (j *logJournal) since(from time.Time) (lines []string, withheld int, err er
 	return lines, withheld, nil
 }
 
-// read returns the stored lines from a time on, the oldest first.
-func (j *logJournal) read(from time.Time) ([]string, error) {
+// read returns the stored lines of a period, the oldest first.
+func (j *logJournal) read(from, to time.Time) ([]string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	var lines []string
@@ -225,7 +253,7 @@ func (j *logJournal) read(from time.Time) ([]string, error) {
 				continue
 			}
 			at, err := time.ParseInLocation(journalStamp, line[:len(journalStamp)], time.Local)
-			if err == nil && !at.Before(from) {
+			if err == nil && !at.Before(from) && !at.After(to) {
 				lines = append(lines, line)
 			}
 		}
@@ -236,14 +264,17 @@ func (j *logJournal) read(from time.Time) ([]string, error) {
 // getLogExport serves the cleaned log as one text. Its head follows the fields
 // of the bug report template.
 func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
-	hours := logExportHours
-	if s := r.URL.Query().Get("hours"); s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 1 || n > logExportMaxHours {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("hours: want a whole number from 1 to %d", logExportMaxHours))
-			return
-		}
-		hours = n
+	now := time.Now()
+	from, to, err := logPeriod(r, now)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	in := d.inst.Load()
+	zones, err := logZones(r, in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if d.journal == nil {
 		writeErr(w, http.StatusConflict, "this daemon keeps no log file")
@@ -254,12 +285,15 @@ func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	now := time.Now()
-	lines, withheld, err := d.journal.since(now.Add(-time.Duration(hours) * time.Hour))
+	lines, withheld, err := d.journal.between(from, to)
 	if err != nil {
 		// The error names the path of the file.
 		writeErr(w, http.StatusInternalServerError, "the log file cannot be read")
 		return
+	}
+	stored := len(lines)
+	if len(zones) > 0 {
+		lines = newZoneFilter(in).keep(lines, zones)
 	}
 	views, _ := nodes.([]tado.ValveView)
 	h := w.Header()
@@ -268,14 +302,26 @@ func (d *daemon) getLogExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	out := bufio.NewWriter(w)
 	defer out.Flush()
-	d.writeLogHead(out, views, hours, len(lines), withheld)
+	d.writeLogHead(out, views)
+	fmt.Fprintf(out, "\nLogs: %s to %s, %d lines\n",
+		from.Local().Format(journalStamp), to.Local().Format(journalStamp+" (UTC-07:00)"), len(lines))
+	if len(zones) > 0 {
+		fmt.Fprintf(out, "Only zones %s and the lines of no room: %d lines of other rooms left out\n", joinInts(zones), stored-len(lines))
+	}
+	if withheld > 0 {
+		fmt.Fprintf(out, "%d lines of an unknown form left out\n", withheld)
+	}
+	if n := d.journal.lost.Load(); n > 0 {
+		fmt.Fprintf(out, "%d lines not stored since the start\n", n)
+	}
+	out.WriteByte('\n')
 	for _, line := range lines {
 		out.WriteString(line)
 		out.WriteByte('\n')
 	}
 }
 
-func (d *daemon) writeLogHead(w io.Writer, views []tado.ValveView, hours, lines, withheld int) {
+func (d *daemon) writeLogHead(w io.Writer, views []tado.ValveView) {
 	banner := "none"
 	if b := liveBanner.Load(); b != nil {
 		banner = *b
@@ -321,14 +367,57 @@ func (d *daemon) writeLogHead(w io.Writer, views []tado.ValveView, hours, lines,
 			fmt.Fprintf(w, "- zone %d %q: %s\n", z.Number, name, strings.Join(ids, ", "))
 		}
 	}
-	fmt.Fprintf(w, "\nLogs: the last %d h, %d lines", hours, lines)
-	if withheld > 0 {
-		fmt.Fprintf(w, ", %d lines of an unknown form left out", withheld)
+}
+
+// logPeriod reads from and to. Without them the period is the last day.
+func logPeriod(r *http.Request, now time.Time) (from, to time.Time, err error) {
+	to = now
+	if s := r.URL.Query().Get("to"); s != "" {
+		if to, err = time.Parse(time.RFC3339, s); err != nil {
+			return from, to, errors.New("to: want a time such as 2026-04-20T09:00:00Z")
+		}
 	}
-	if n := d.journal.lost.Load(); n > 0 {
-		fmt.Fprintf(w, ", %d lines not stored since the start", n)
+	from = to.Add(-logExportPeriod)
+	if s := r.URL.Query().Get("from"); s != "" {
+		if from, err = time.Parse(time.RFC3339, s); err != nil {
+			return from, to, errors.New("from: want a time such as 2026-04-20T09:00:00Z")
+		}
 	}
-	fmt.Fprint(w, "\n\n")
+	if !from.Before(to) {
+		return from, to, errors.New("from must be before to")
+	}
+	return from, to, nil
+}
+
+// logZones reads the zone numbers of zones, such as 2,5. None means every room.
+func logZones(r *http.Request, in *tado.Install) ([]int, error) {
+	s := r.URL.Query().Get("zones")
+	if s == "" {
+		return nil, nil
+	}
+	var zones []int
+	for part := range strings.SplitSeq(s, ",") {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, errors.New("zones: want zone numbers such as 2,5")
+		}
+		if in == nil {
+			return nil, errNoInstall
+		}
+		if _, err := in.ZoneByNumber(n); err != nil {
+			return nil, fmt.Errorf("zones: the installation has no zone %d", n)
+		}
+		zones = append(zones, n)
+	}
+	return zones, nil
+}
+
+func joinInts(list []int) string {
+	out := make([]string, len(list))
+	for i, n := range list {
+		out[i] = strconv.Itoa(n)
+	}
+	return strings.Join(out, ", ")
 }
 
 // runsAs is the answer to "How you run freedo" of the bug report template.

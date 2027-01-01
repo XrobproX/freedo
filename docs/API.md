@@ -270,7 +270,7 @@ See [State export and import](#state-export-and-import).
 
 | Route | Purpose |
 |---|---|
-| `GET /api/log/export?hours=24` | Download the log of the daemon without private data, as text. |
+| `GET /api/log/export` | Download the log of the daemon without private data, as text. |
 
 See [Log for a report](#log-for-a-report).
 
@@ -1816,10 +1816,22 @@ file only grows. Rotate or delete it from time to time.
 
 ## Log for a report
 
-`GET /api/log/export` answers with one text that can go into a public issue. `hours` is the period, a
-whole number from 1 to 168, and 24 without it. Another value gets `400`. A daemon that could not open
-its log file answers `409`. The route has the access rules of the
-[state export](#state-export-and-import).
+`GET /api/log/export` answers with one text that can go into a public issue. The route has the access
+rules of the [state export](#state-export-and-import). A daemon that could not open its log file
+answers `409`.
+
+| Parameter | Meaning |
+|---|---|
+| `from`, `to` | The period, RFC 3339. Without `to` it ends now, and without `from` it is one day long. |
+| `zones` | Zone numbers such as `2,5`. Without it the text holds every room. |
+
+A wrong value, a period that ends before it starts and an unknown zone get `400`. `logSinceUnix` of
+`GET /api/health` is the time of the first stored line.
+
+`zones` leaves out the lines that name only other rooms or their devices. A line that names no room
+stays, for example a restart or a fault of the bridge, because it can be the cause. So does a line with a
+device name that the installation no longer has. The head says which rooms the text holds and how many
+lines are left out.
 
 The head follows the fields of the bug report template: the version, how freedo runs, the bridge
 firmware, and the type and the firmware of each device. The log lines follow.

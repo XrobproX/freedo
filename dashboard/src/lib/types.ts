@@ -86,6 +86,8 @@ export interface Health {
 	bridgePresent: boolean;
 	startedAt: string;
 	uptimeSec: number;
+	/** The first line of the stored log, in unix seconds. Absent without a log. */
+	logSinceUnix?: number;
 	away: boolean;
 	unhandled: number;
 	rxQueue: number;

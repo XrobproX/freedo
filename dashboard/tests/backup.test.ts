@@ -83,7 +83,7 @@ describe('the backup calls', () => {
 		await exportState({ base: 'http://daemon/', fetch: fetchStub });
 		await importState(new Blob(['x']), { base: 'http://daemon/', fetch: fetchStub });
 		await recalibrate({ base: 'http://daemon/', fetch: fetchStub });
-		await exportLog(24, { base: 'http://daemon/', fetch: fetchStub });
+		await exportLog({ from: new Date(0), to: new Date(1), zones: [2] }, { base: 'http://daemon/', fetch: fetchStub });
 		await updateBridge({ base: 'http://daemon/', fetch: fetchStub });
 		await bridgeImage({ base: 'http://daemon/', fetch: fetchStub });
 		await linkBridge({ address: '192.0.2.10', key: '00' }, { base: 'http://daemon/', fetch: fetchStub });

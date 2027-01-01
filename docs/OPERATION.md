@@ -198,8 +198,9 @@ Settings shows the health summary of the daemon: radio mode, transmit, calibrati
 every other counter behind All counters. It marks `serialErrors` above zero with a warning: see
 [Serial link faults](#serial-link-faults). The foot of the page names the version of the daemon.
 
-Settings also has the section Log for a report. It shows the log of the last 6, 24 or 48 hours without
-serial numbers, addresses, keys and names of people, and saves the text that it shows. The daemon sends
+Settings also has the section Log for a report. It shows the log of a period, for all rooms or
+for some, without serial numbers, addresses, keys and names of people, and saves the text that it shows.
+The lines of no room, such as a restart, always stay. The daemon sends
 it nowhere. It keeps this log in `freedo-log.txt` beside the state database, in at most four files of
 5 MB, and the log there is already without private data. [API.md](API.md#log-for-a-report) lists what
 goes and what stays.
