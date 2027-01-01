@@ -293,6 +293,18 @@ textarea {
 	font-size: var(--text-small-size);
 }
 
+/* Safari on iOS sizes a native date field by itself: it ignores the width, runs out of the page and
+   centres its text. Without the native look it follows the rules above. */
+input[type='datetime-local'].input {
+	appearance: none;
+	max-width: 100%;
+}
+
+input[type='datetime-local'].input::-webkit-date-and-time-value {
+	margin: 0;
+	text-align: left;
+}
+
 .input[aria-invalid='true'] {
 	border-color: var(--status-fault);
 }
