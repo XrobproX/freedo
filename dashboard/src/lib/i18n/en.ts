@@ -557,7 +557,7 @@ export const en = {
 	'settings.log.order': 'The start must be before the end.',
 	'settings.log.room': 'Room',
 	'settings.log.allRooms': 'All rooms',
-	'settings.log.hideNames': 'Replace room and device names',
+	'settings.log.hideNames': 'Anonymize room and device names',
 	'settings.log.general': 'Lines of no room, such as a restart, always stay.',
 	'settings.log.preview': 'Preview',
 	'settings.log.download': 'Download',
