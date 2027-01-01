@@ -199,7 +199,7 @@ every other counter behind All counters. It marks `serialErrors` above zero with
 [Serial link faults](#serial-link-faults). The foot of the page names the version of the daemon.
 
 Settings also has the section Diagnostics. Export log opens a page of its own, which shows the log
-of a period, for all rooms or for some, without serial numbers, addresses, keys and names of people,
+of a period, for all rooms or for one, without serial numbers, addresses, keys and names of people,
 and saves the text that it shows. The lines of no room, such as a restart, always stay. The daemon
 sends it nowhere. It keeps this log in `freedo-log.txt` beside the state database, in at most four
 files of 5 MB, and the log there is already without private data. [API.md](API.md#log-for-a-report)

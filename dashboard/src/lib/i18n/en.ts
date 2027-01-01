@@ -555,7 +555,7 @@ export const en = {
 	'settings.log.to': 'To',
 	'settings.log.since': 'Available from {time}.',
 	'settings.log.order': 'The start must be before the end.',
-	'settings.log.rooms': 'Rooms',
+	'settings.log.room': 'Room',
 	'settings.log.allRooms': 'All rooms',
 	'settings.log.general': 'Lines of no room, such as a restart, always stay.',
 	'settings.log.preview': 'Preview',

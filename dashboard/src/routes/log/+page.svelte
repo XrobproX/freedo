@@ -11,23 +11,15 @@
 	const start = recent(24, new Date());
 	let from = $state(start.from);
 	let to = $state(start.to);
-	let zones = $state<number[]>([]);
+	/** The number of the chosen room, empty for all. */
+	let room = $state('');
+	const zones = $derived(room === '' ? [] : [Number(room)]);
 	const rooms = $derived(data.zones?.declared ?? []);
 	const period = $derived(logPeriod(from, to));
 	const since = $derived(data.health?.logSinceUnix);
 	let busy = $state(false);
 	let failure = $state<string | null>(null);
 	let file = $state<LogFile | null>(null);
-
-	function toggle(zone: number) {
-		zones = zones.includes(zone) ? zones.filter((n) => n !== zone) : [...zones, zone].sort((a, b) => a - b);
-		file = null;
-	}
-
-	function allRooms() {
-		zones = [];
-		file = null;
-	}
 
 	async function preview() {
 		if (!period) return;
@@ -85,6 +77,17 @@
 			<span>{t('settings.log.to')}</span>
 			<input class="input num" type="datetime-local" bind:value={to} oninput={() => (file = null)} aria-invalid={!period} data-testid="log-to" />
 		</label>
+		{#if rooms.length > 0}
+			<label class="when">
+				<span>{t('settings.log.room')}</span>
+				<select class="input" bind:value={room} onchange={() => (file = null)} data-testid="log-room">
+					<option value="">{t('settings.log.allRooms')}</option>
+					{#each rooms as z (z.number)}
+						<option value={String(z.number)}>{z.name}</option>
+					{/each}
+				</select>
+			</label>
+		{/if}
 	</div>
 	{#if !period}
 		<p class="notice tone-warning" role="alert"><Icon name="warning" /><span>{t('settings.log.order')}</span></p>
@@ -92,17 +95,8 @@
 	{#if since}
 		<p class="note">{t('settings.log.since', { time: fmt.dateTime(since * 1000) })}</p>
 	{/if}
-	{#if rooms.length > 0}
-		<fieldset data-testid="log-rooms">
-			<legend>{t('settings.log.rooms')}</legend>
-			<div class="rooms">
-				<label class="check"><input type="checkbox" checked={zones.length === 0} onchange={(e) => { allRooms(); e.currentTarget.checked = true; }} />{t('settings.log.allRooms')}</label>
-				{#each rooms as room (room.number)}
-					<label class="check"><input type="checkbox" checked={zones.includes(room.number)} onchange={() => toggle(room.number)} />{room.name}</label>
-				{/each}
-			</div>
-		</fieldset>
-		{#if zones.length > 0}<p class="note">{t('settings.log.general')}</p>{/if}
+	{#if room !== ''}
+		<p class="note">{t('settings.log.general')}</p>
 	{/if}
 	<div class="actions">
 		<button class="btn" type="button" onclick={preview} disabled={busy || !period}>{busy ? t('state.loading') : t('settings.log.preview')}</button>
@@ -130,22 +124,8 @@
 		text-decoration: none;
 	}
 
-	fieldset {
-		display: grid;
-		margin: 0;
-		padding: 0;
-		border: 0;
-	}
-
 	.note {
 		margin: 0 0.25rem;
-	}
-
-	legend {
-		padding: 0 0.25rem;
-		color: var(--text-muted);
-		font-size: var(--text-small-size);
-		font-weight: var(--weight-medium);
 	}
 
 	.range {
@@ -156,7 +136,7 @@
 
 	.when {
 		display: grid;
-		grid-template-columns: 2.5rem minmax(0, 1fr);
+		grid-template-columns: 3.5rem minmax(0, 1fr);
 		align-items: center;
 		color: var(--text-muted);
 		font-size: var(--text-small-size);
@@ -166,13 +146,6 @@
 	.range .input {
 		width: 100%;
 		min-width: 0;
-	}
-
-	.rooms {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0 1.25rem;
-		padding: 0 0.25rem;
 	}
 
 	.actions {

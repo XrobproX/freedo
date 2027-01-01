@@ -555,7 +555,7 @@ export const de: Record<Key, string> = {
 	'settings.log.to': 'Bis',
 	'settings.log.since': 'Verfügbar ab {time}.',
 	'settings.log.order': 'Der Anfang muss vor dem Ende liegen.',
-	'settings.log.rooms': 'Räume',
+	'settings.log.room': 'Raum',
 	'settings.log.allRooms': 'Alle Räume',
 	'settings.log.general': 'Zeilen ohne Raum, etwa ein Neustart, bleiben immer drin.',
 	'settings.log.preview': 'Vorschau',

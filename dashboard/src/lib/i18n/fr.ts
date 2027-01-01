@@ -555,7 +555,7 @@ export const fr: Record<Key, string> = {
 	'settings.log.to': 'À',
 	'settings.log.since': 'Disponible à partir du {time}.',
 	'settings.log.order': 'Le début doit précéder la fin.',
-	'settings.log.rooms': 'Pièces',
+	'settings.log.room': 'Pièce',
 	'settings.log.allRooms': 'Toutes les pièces',
 	'settings.log.general': 'Les lignes sans pièce, comme un redémarrage, restent toujours.',
 	'settings.log.preview': 'Aperçu',
