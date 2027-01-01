@@ -39,7 +39,7 @@
 			},
 			{ href: resolve('/programs'), label: 'nav.programs', icon: 'calendar', active: route === '/programs' },
 			{ href: resolve('/devices'), label: 'nav.devices', icon: 'devices', active: route === '/devices' || route.startsWith('/rooms') },
-			{ href: resolve('/settings'), label: 'nav.settings', icon: 'sliders', active: route === '/settings' }
+			{ href: resolve('/settings'), label: 'nav.settings', icon: 'sliders', active: route === '/settings' || route === '/log' }
 		];
 	});
 

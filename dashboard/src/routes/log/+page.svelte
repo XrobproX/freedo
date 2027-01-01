@@ -1,11 +1,12 @@
 <script lang="ts">
-	import { auth } from './auth.svelte.ts';
-	import { exportLog, refusal, type LogFile } from './backup.ts';
-	import { data } from './data.svelte.ts';
-	import { fmt, t } from './i18n.svelte.ts';
-	import Icon from './Icon.svelte';
-	import { logPeriod, recent } from './logperiod.ts';
-	import { toasts } from './toast.svelte.ts';
+	import { resolve } from '$app/paths';
+	import { auth } from '#lib/auth.svelte.ts';
+	import { exportLog, refusal, type LogFile } from '#lib/backup.ts';
+	import { data } from '#lib/data.svelte.ts';
+	import { fmt, t } from '#lib/i18n.svelte.ts';
+	import Icon from '#lib/Icon.svelte';
+	import { logPeriod, recent } from '#lib/logperiod.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 
 	const periods = [6, 24, 48];
 	const start = recent(24, new Date());
@@ -82,8 +83,9 @@
 	}
 </script>
 
-<section class="section" aria-labelledby="log-title" data-testid="log-export">
-	<div class="section-head"><h2 id="log-title">{t('settings.log')}</h2></div>
+<section class="page" data-testid="log-export">
+	<a class="back small" href={resolve('/settings')}><Icon name="back" size={16} />{t('settings.title')}</a>
+	<h1>{t('settings.log')}</h1>
 	<p class="note">{t('settings.log.about')}</p>
 	{#if failure}
 		<p class="notice tone-fault" role="alert" data-testid="log-error"><Icon name="fault" /><span>{failure}</span></p>
@@ -141,6 +143,14 @@
 </section>
 
 <style>
+	.back {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+		justify-self: start;
+		text-decoration: none;
+	}
+
 	fieldset {
 		display: grid;
 		margin: 0;
@@ -194,7 +204,7 @@
 	}
 
 	pre {
-		max-height: 24rem;
+		max-height: max(24rem, 65vh);
 		margin: 0;
 		padding: 0.875rem;
 		overflow: auto;
