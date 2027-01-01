@@ -166,6 +166,10 @@ a [restore](#backup) replaced, with their network keys. The only data outside th
 The backup is cold: Home Assistant stops the add-on, copies the folder and starts the add-on again.
 A cold backup keeps the SQLite files consistent.
 
+The log `freedo-log.txt` and its older parts `freedo-log.txt.1` to `.3` hold the log of the last days without
+serial numbers, keys and names of people. Settings shows it under Log for a report. Home Assistant
+backups leave these files out.
+
 The log `freedo-unhandled.log` grows without a limit. Delete it from time to time. It can hold
 device labels and serial numbers: remove them before you share it.
 

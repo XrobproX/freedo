@@ -181,6 +181,7 @@ type daemon struct {
 	radioFault       string
 	faultMu          sync.Mutex // radioFault changes while the daemon retries the bridge
 	bridgeFW         bridgeFirmware
+	journal          *logJournal   // nil without a log file
 	radioReady       chan struct{} // the bridge opens and configures again: restart to start it
 	mode             string
 	cmds             chan func()
@@ -460,6 +461,7 @@ func newDaemon(in *tado.Install, emu *tado.EmuState, radio radio.Radio, dryRun b
 // leaves the emulator and the daemon exactly as they were.
 func (d *daemon) setInstall(in *tado.Install) (added, removed []string, err error) {
 	before := d.inst.Load()
+	d.journal.learn(in)
 	added, removed, err = d.emu.SetInstall(in)
 	if err != nil {
 		return nil, nil, err
@@ -2493,6 +2495,7 @@ func (d *daemon) mux() *http.ServeMux {
 	m.HandleFunc("GET /api/nodes/{id}/resource", d.getNodeResource)
 	m.HandleFunc("GET /api/heatsource/capabilities", d.getHeatsourceCaps)
 	m.HandleFunc("GET /api/state/export", d.getStateExport)
+	m.HandleFunc("GET /api/log/export", d.getLogExport)
 	m.HandleFunc("POST /api/state/import", d.postStateImport)
 	d.installRoutes(m)
 	return m
@@ -5255,6 +5258,15 @@ flags:
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
 
+	cleaner := newLogCleaner(token, os.Getenv(cc1101.BridgeKeyEnv))
+	cleaner.learn(in)
+	journal := openJournal(filepath.Join(filepath.Dir(dbPath), journalFile), cleaner, os.Stderr)
+	if journal != nil {
+		log.SetOutput(io.MultiWriter(os.Stderr, journal))
+		defer journal.close()
+	}
+	journal.note("freedo: version %s starts, %d devices, %d zones", buildinfo.Version, len(in.Devices), len(in.Zones))
+
 	var uw io.Writer = os.Stderr
 	if f, err := os.OpenFile(*unhandled, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		defer f.Close()
@@ -5334,7 +5346,7 @@ flags:
 	}
 
 	d := newDaemon(in, emu, link, !*doTx || radioFault != "", mode)
-	d.radioFault = radioFault
+	d.radioFault, d.journal = radioFault, journal
 	d.bridgeFW.init(*bridgeFirmwarePath, *port, updateResult)
 	d.bridgeFW.network, d.bridgeFW.running = bridgeNetwork, updating
 	d.lbt = lbtSetting
@@ -5405,6 +5417,10 @@ flags:
 	if *doTx {
 		txState = "ARMED"
 	}
+	journal.note("daemon: mode=%s tx=%s", mode, txState)
+	if radioFault != "" {
+		journal.note("radio: %s", radioFault)
+	}
 	fmt.Printf("daemon: mode=%s tx=%s addr=%s home=%d devices=%d zones=%d coordinator=%s short=%s\n",
 		mode, txState, *addr, in.HomeID, len(in.Devices), len(in.Zones),
 		hex.EncodeToString(in.CoordinatorEUI()), tado.ShortFromWire(in.CoordinatorEUI()))
@@ -5427,7 +5443,7 @@ flags:
 		timeout = t.C
 	}
 	var httpErr, radioErr error
-	restart, restartWhy := false, "the import"
+	restart, restartWhy, stopWhy := false, "the import", "the run time is over"
 	select {
 	case <-d.restart:
 		restart = true
@@ -5440,6 +5456,7 @@ flags:
 		fmt.Println("bridge: a firmware update is asked for, restarting without the radio")
 	case s := <-sig:
 		fmt.Printf("interrupted by %s\n", s)
+		stopWhy = s.String()
 		// A second signal leaves at once, whatever the shutdown is waiting for.
 		go func() {
 			<-sig
@@ -5447,11 +5464,18 @@ flags:
 		}()
 	case <-timeout:
 	case httpErr = <-srvErr:
+		stopWhy = "http: " + httpErr.Error()
 	case radioErr = <-d.radioLost:
 		// A supervisor (systemd, a container restart policy) starts a new
 		// process, which opens the bridge again.
 		fmt.Fprintf(os.Stderr, "radio loop ended: %v\n", radioErr)
+		stopWhy = "radio: " + radioErr.Error()
 	}
+
+	if restart {
+		stopWhy = "restart after " + restartWhy
+	}
+	journal.note("freedo: stops: %s", stopWhy)
 
 	backstop := time.AfterFunc(shutdownBudget, func() {
 		fmt.Fprintf(os.Stderr, "WARNING: shutdown did not finish within %s, leaving now\n", shutdownBudget)
@@ -5487,6 +5511,9 @@ flags:
 	if store != nil {
 		closeWithin("the state database", stateCloseBudget, store.Close)
 	}
+	journal.note("freedo: stopped")
+	// die and the restart below leave without the deferred calls.
+	journal.close()
 	fmt.Println("daemon stopped")
 	if httpErr != nil {
 		die("http: %v", httpErr)

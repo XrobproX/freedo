@@ -97,7 +97,8 @@ Supervisor: the variable `SUPERVISOR_TOKEN` must be set. Outside the Supervisor 
 One route returns the network key: `GET /api/state/export`, the whole database. Its counterpart
 `POST /api/state/import` replaces the network key, the identity and the installation. Every Home
 Assistant user can reach ingress, so these two routes are a class of their own, listed in
-`internal/daemon/ingress_admin_routes.json`. The same class holds `POST /api/radio/calibrate`, which
+`internal/daemon/ingress_admin_routes.json`. The same class holds `GET /api/log/export`, the log
+without private data, and `POST /api/radio/calibrate`, which
 forgets the receiver calibration and moves the radio register, and the import from the tado cloud
 (`/api/install/import`, `/api/install/import/login` and `/api/install/import/read`). It reads a tado account,
 whose access token stays in the memory of the daemon for at most 10 minutes. The class also holds the routes
