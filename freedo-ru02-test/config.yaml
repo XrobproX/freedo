@@ -1,5 +1,5 @@
 name: freedo RU02 test
-version: "0.12.10-ru02test.10"
+version: "0.12.11-ru02test.11"
 slug: freedo_ru02_test
 description: Isolated experimental freedo build for RU02 testing
 url: https://github.com/XrobproX/freedo/tree/fix/notify-every-manual-change
@@ -10,6 +10,8 @@ arch:
 stage: experimental
 startup: services
 backup: cold
+backup_exclude:
+  - "freedo-log.txt*"
 ingress: true
 ingress_port: 18080
 homeassistant_api: true
