@@ -8,12 +8,9 @@
 	import { logPeriod, recent } from '#lib/logperiod.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 
-	const periods = [6, 24, 48];
 	const start = recent(24, new Date());
 	let from = $state(start.from);
 	let to = $state(start.to);
-	/** The quick choice that filled the fields, null after a change by hand. */
-	let hours = $state<number | null>(24);
 	let zones = $state<number[]>([]);
 	const rooms = $derived(data.zones?.declared ?? []);
 	const period = $derived(logPeriod(from, to));
@@ -21,17 +18,6 @@
 	let busy = $state(false);
 	let failure = $state<string | null>(null);
 	let file = $state<LogFile | null>(null);
-
-	function choose(value: number) {
-		({ from, to } = recent(value, new Date()));
-		hours = value;
-		file = null;
-	}
-
-	function edited() {
-		hours = null;
-		file = null;
-	}
 
 	function toggle(zone: number) {
 		zones = zones.includes(zone) ? zones.filter((n) => n !== zone) : [...zones, zone].sort((a, b) => a - b);
@@ -83,32 +69,21 @@
 	}
 </script>
 
-<section class="page" data-testid="log-export">
+<section class="page compact" data-testid="log-export">
 	<a class="back small" href={resolve('/settings')}><Icon name="back" size={16} />{t('settings.title')}</a>
 	<h1>{t('settings.log')}</h1>
 	<p class="note">{t('settings.log.about')}</p>
 	{#if failure}
 		<p class="notice tone-fault" role="alert" data-testid="log-error"><Icon name="fault" /><span>{failure}</span></p>
 	{/if}
-	<fieldset>
-		<legend class="sr-only">{t('settings.log.period')}</legend>
-		<div class="segmented">
-			{#each periods as n (n)}
-				<label>
-					<input type="radio" name="log-period" checked={hours === n} onchange={() => choose(n)} />
-					{t('settings.log.hours', { n })}
-				</label>
-			{/each}
-		</div>
-	</fieldset>
 	<div class="range">
-		<label class="field">
+		<label class="when">
 			<span>{t('settings.log.from')}</span>
-			<input class="input num" type="datetime-local" bind:value={from} oninput={edited} aria-invalid={!period} data-testid="log-from" />
+			<input class="input num" type="datetime-local" bind:value={from} oninput={() => (file = null)} aria-invalid={!period} data-testid="log-from" />
 		</label>
-		<label class="field">
+		<label class="when">
 			<span>{t('settings.log.to')}</span>
-			<input class="input num" type="datetime-local" bind:value={to} oninput={edited} aria-invalid={!period} data-testid="log-to" />
+			<input class="input num" type="datetime-local" bind:value={to} oninput={() => (file = null)} aria-invalid={!period} data-testid="log-to" />
 		</label>
 	</div>
 	{#if !period}
@@ -143,6 +118,10 @@
 </section>
 
 <style>
+	.compact {
+		gap: 0.75rem;
+	}
+
 	.back {
 		display: inline-flex;
 		align-items: center;
@@ -162,12 +141,6 @@
 		margin: 0 0.25rem;
 	}
 
-	.segmented {
-		display: grid;
-		justify-self: stretch;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-	}
-
 	legend {
 		padding: 0 0.25rem;
 		color: var(--text-muted);
@@ -177,8 +150,17 @@
 
 	.range {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
-		gap: 0.5rem;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+		gap: 0.5rem 1.25rem;
+	}
+
+	.when {
+		display: grid;
+		grid-template-columns: 2.5rem minmax(0, 1fr);
+		align-items: center;
+		color: var(--text-muted);
+		font-size: var(--text-small-size);
+		font-weight: var(--weight-medium);
 	}
 
 	.range .input {
